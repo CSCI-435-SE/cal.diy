@@ -4,8 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrismaOidcSignInRepository } from "./PrismaOidcSignInRepository";
 
 const prismaMock = {
-  account: { findUnique: vi.fn() },
-  user: { findFirst: vi.fn(), create: vi.fn() },
+  account: { findUnique: vi.fn(), create: vi.fn() },
+  user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
 };
 
 const repository = new PrismaOidcSignInRepository(prismaMock as unknown as PrismaClient);
@@ -92,6 +92,105 @@ describe("PrismaOidcSignInRepository", () => {
       prismaMock.user.findFirst.mockResolvedValue(null);
 
       await expect(repository.findUserIdByEmailIncludeSecondaryEmails("ada@uni.edu")).resolves.toBeNull();
+    });
+  });
+
+  describe("findUserByEmail (#176, #131 criterion 27a)", () => {
+    const row = {
+      id: 42,
+      email: "ada@uni.edu",
+      twoFactorEnabled: true,
+      locked: false,
+      role: "ADMIN",
+      emailVerified: new Date("2026-01-01T00:00:00Z"),
+    };
+
+    it("matches the primary email only", async () => {
+      prismaMock.user.findUnique.mockResolvedValue(row);
+
+      await repository.findUserByEmail("ada@uni.edu");
+
+      expect(prismaMock.user.findUnique.mock.calls[0][0].where).toEqual({ email: "ada@uni.edu" });
+    });
+
+    it("returns the role and whether the email of the user is verified", async () => {
+      prismaMock.user.findUnique.mockResolvedValue(row);
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toEqual({
+        id: 42,
+        email: "ada@uni.edu",
+        twoFactorEnabled: true,
+        locked: false,
+        role: "ADMIN",
+        emailVerified: true,
+      });
+    });
+
+    it("reports an email that was never verified", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({ ...row, emailVerified: null });
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toMatchObject({
+        emailVerified: false,
+      });
+    });
+
+    it("returns null when no user has the email as primary email", async () => {
+      prismaMock.user.findUnique.mockResolvedValue(null);
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toBeNull();
+    });
+
+    it("selects no password and no other field", async () => {
+      prismaMock.user.findUnique.mockResolvedValue(row);
+
+      await repository.findUserByEmail("ada@uni.edu");
+
+      expect(prismaMock.user.findUnique.mock.calls[0][0].select).toEqual({
+        id: true,
+        email: true,
+        twoFactorEnabled: true,
+        locked: true,
+        role: true,
+        emailVerified: true,
+      });
+    });
+  });
+
+  describe("createAccount (#176, #131 criterion 27a)", () => {
+    const link = { ...accountKey, userId: 42, email: "ada@uni.edu" };
+
+    it("creates the Account row for the user, the provider and the sub, with no token", async () => {
+      prismaMock.account.create.mockResolvedValue({ id: "acc_1" });
+
+      await expect(repository.createAccount(link)).resolves.toBe(true);
+      expect(prismaMock.account.create.mock.calls[0][0].data).toEqual({
+        userId: 42,
+        type: "oauth",
+        provider: "oidc-prov_1",
+        providerAccountId: "sub-123",
+        providerEmail: "ada@uni.edu",
+      });
+    });
+
+    it("does not change the user", async () => {
+      prismaMock.account.create.mockResolvedValue({ id: "acc_1" });
+
+      await repository.createAccount(link);
+
+      expect(prismaMock.user.create).not.toHaveBeenCalled();
+      expect(prismaMock.account.create.mock.calls[0][0].data.user).toBeUndefined();
+    });
+
+    it("returns false when the provider and the sub already have an Account row", async () => {
+      prismaMock.account.create.mockRejectedValue(prismaError("P2002"));
+
+      await expect(repository.createAccount(link)).resolves.toBe(false);
+    });
+
+    it("passes every other database error on", async () => {
+      prismaMock.account.create.mockRejectedValue(prismaError("P2003"));
+
+      await expect(repository.createAccount(link)).rejects.toThrow();
     });
   });
 

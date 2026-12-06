@@ -6,10 +6,21 @@ export interface OidcLinkedUserDto {
   locked: boolean;
 }
 
+/** An existing user that holds the email of a first OIDC login, with what the auto-link rule reads. */
+export interface OidcLinkCandidateDto extends OidcLinkedUserDto {
+  role: "USER" | "ADMIN";
+  emailVerified: boolean;
+}
+
 /** One identity at one provider: the value of `Account.provider` and the provider's `sub`. */
 export interface OidcAccountKeyDto {
   provider: string;
   providerAccountId: string;
+}
+
+export interface OidcAccountLinkDto extends OidcAccountKeyDto {
+  userId: number;
+  email: string;
 }
 
 export interface OidcNewUserDto extends OidcAccountKeyDto {

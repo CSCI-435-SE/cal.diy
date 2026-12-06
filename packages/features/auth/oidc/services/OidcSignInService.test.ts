@@ -6,6 +6,8 @@ const providerRepository = { findEnabled: vi.fn() };
 const signInRepository = {
   findUserByAccount: vi.fn(),
   findUserIdByEmailIncludeSecondaryEmails: vi.fn(),
+  findUserByEmail: vi.fn(),
+  createAccount: vi.fn(),
   createUserWithAccount: vi.fn(),
 };
 const featureRepository = { checkIfFeatureIsEnabledGlobally: vi.fn() };
@@ -25,6 +27,16 @@ const uniProvider: OidcProviderPublicDto = {
 const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false, locked: false };
 const createdUser = { id: 8, email: "ada@uni.edu", twoFactorEnabled: false, locked: false };
 
+const owningProvider = { ...uniProvider, ownedDomains: ["uni.edu"] };
+const existingUser = {
+  id: 42,
+  email: "ada@uni.edu",
+  twoFactorEnabled: false,
+  locked: false,
+  role: "USER" as const,
+  emailVerified: true,
+};
+
 const verifiedClaims = { sub: "sub-123", email: "ada@uni.edu", email_verified: true, name: "Ada Lovelace" };
 
 function signIn(
@@ -38,7 +50,20 @@ function signIn(
 function expectNoUserLookupAndNoWrite() {
   expect(signInRepository.findUserByAccount).not.toHaveBeenCalled();
   expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
+  expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+  expectNoWrite();
+}
+
+function expectNoWrite() {
+  expect(signInRepository.createAccount).not.toHaveBeenCalled();
   expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+}
+
+/** A first login whose email is the primary email of an existing user, at a provider that owns the domain. */
+function givenLinkableUser(user: Partial<typeof existingUser> & { role?: "USER" | "ADMIN" } = {}) {
+  providerRepository.findEnabled.mockResolvedValue([owningProvider]);
+  signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(42);
+  signInRepository.findUserByEmail.mockResolvedValue({ ...existingUser, ...user });
 }
 
 beforeEach(() => {
@@ -48,6 +73,8 @@ beforeEach(() => {
   providerRepository.findEnabled.mockResolvedValue([uniProvider]);
   signInRepository.findUserByAccount.mockResolvedValue(null);
   signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(null);
+  signInRepository.findUserByEmail.mockResolvedValue(null);
+  signInRepository.createAccount.mockResolvedValue(true);
   signInRepository.createUserWithAccount.mockResolvedValue(createdUser);
   featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(false);
 });
@@ -292,6 +319,175 @@ describe("OidcSignInService", () => {
       signInRepository.createUserWithAccount.mockResolvedValue(null);
 
       await expect(signIn()).resolves.toEqual({ allowed: false, error: "oidc-account-exists" });
+    });
+  });
+
+  describe("auto-link to an existing user (#176, #131 criterion 27a)", () => {
+    const exists = { allowed: false, error: "oidc-account-exists" };
+
+    it("links the login to the user that has the email as primary email, and signs that user in", async () => {
+      givenLinkableUser();
+
+      await expect(signIn()).resolves.toEqual({
+        allowed: true,
+        user: { id: 42, email: "ada@uni.edu", twoFactorEnabled: false, locked: false },
+        isNewUser: false,
+      });
+      expect(signInRepository.createAccount).toHaveBeenCalledTimes(1);
+      expect(signInRepository.createAccount).toHaveBeenCalledWith({
+        provider: "oidc-prov_1",
+        providerAccountId: "sub-123",
+        userId: 42,
+        email: "ada@uni.edu",
+      });
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+    });
+
+    it("gives the 2FA state of the linked user to the caller", async () => {
+      givenLinkableUser({ twoFactorEnabled: true });
+
+      const result = await signIn();
+
+      expect(result).toMatchObject({ allowed: true, user: { twoFactorEnabled: true } });
+    });
+
+    it("links when new accounts are off and sign-up is disabled site-wide", async () => {
+      givenLinkableUser();
+      providerRepository.findEnabled.mockResolvedValue([{ ...owningProvider, allowSignup: false }]);
+      vi.stubEnv("NEXT_PUBLIC_DISABLE_SIGNUP", "true");
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 42 } });
+    });
+
+    it("matches the owned domain without regard to case or surrounding spaces", async () => {
+      givenLinkableUser();
+      providerRepository.findEnabled.mockResolvedValue([{ ...uniProvider, ownedDomains: [" Uni.EDU "] }]);
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true });
+    });
+
+    it.each([
+      ["the provider has no owned-domain field", uniProvider],
+      ["the owned list is empty", { ...uniProvider, ownedDomains: [] }],
+      ["the domain is not on the owned list", { ...uniProvider, ownedDomains: ["other.edu"] }],
+      ["the domain is a subdomain of an owned domain", { ...uniProvider, ownedDomains: ["edu"] }],
+      ["an owned domain is a subdomain of the domain", { ...uniProvider, ownedDomains: ["cs.uni.edu"] }],
+      ["the domain only ends like an owned domain", { ...uniProvider, ownedDomains: ["i.edu"] }],
+      [
+        "the domain is allowed for sign-up but not owned",
+        { ...uniProvider, allowedDomains: ["uni.edu"], ownedDomains: [] },
+      ],
+    ])("rejects and writes nothing when %s", async (_case, provider) => {
+      givenLinkableUser();
+      providerRepository.findEnabled.mockResolvedValue([provider]);
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("uses the part after the last @ as the domain", async () => {
+      givenLinkableUser({ email: '"uni.edu@"@evil.example' });
+      providerRepository.findEnabled.mockResolvedValue([owningProvider]);
+
+      await expect(signIn({ ...verifiedClaims, email: '"uni.edu@"@evil.example' })).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("never links a user with the ADMIN role", async () => {
+      givenLinkableUser({ role: "ADMIN" });
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("does not link a user whose own email was never verified", async () => {
+      givenLinkableUser({ emailVerified: false });
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("does not link when the email is only a secondary email of the user", async () => {
+      givenLinkableUser();
+      signInRepository.findUserByEmail.mockResolvedValue(null);
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expect(signInRepository.findUserByEmail).toHaveBeenCalledWith("ada@uni.edu");
+      expectNoWrite();
+    });
+
+    it("does not link when two users hold the address", async () => {
+      givenLinkableUser({ id: 43 });
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("rejects a locked user that could link, and writes nothing", async () => {
+      givenLinkableUser({ locked: true });
+
+      await expect(signIn()).resolves.toEqual({ allowed: false, error: "user-account-locked" });
+      expectNoWrite();
+    });
+
+    it.each([
+      ["the domain is not owned", { ...uniProvider, ownedDomains: [] }, {}],
+      ["the user is an admin", owningProvider, { role: "ADMIN" as const }],
+      ["the user's email is not verified", owningProvider, { emailVerified: false }],
+    ])("does not tell that the user is locked when %s", async (_case, provider, user) => {
+      givenLinkableUser({ ...user, locked: true });
+      providerRepository.findEnabled.mockResolvedValue([provider]);
+
+      await expect(signIn()).resolves.toEqual(exists);
+    });
+
+    it("does not link when the provider did not verify the email", async () => {
+      givenLinkableUser();
+
+      await expect(signIn({ ...verifiedClaims, email_verified: "true" })).resolves.toEqual({
+        allowed: false,
+        error: "unverified-email",
+      });
+      expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("allows the login when the same login wrote the Account row first", async () => {
+      givenLinkableUser();
+      signInRepository.createAccount.mockResolvedValue(false);
+      signInRepository.findUserByAccount.mockResolvedValueOnce(null).mockResolvedValueOnce(linkedUser);
+      signInRepository.findUserByEmail.mockResolvedValue({ ...existingUser, id: 7 });
+      signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(7);
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 7 }, isNewUser: false });
+    });
+
+    it.each([
+      ["another user", { ...linkedUser, id: 99 }],
+      ["no user", null],
+    ])("rejects when the write fails and the Account row belongs to %s", async (_case, winner) => {
+      givenLinkableUser();
+      signInRepository.createAccount.mockResolvedValue(false);
+      signInRepository.findUserByAccount.mockResolvedValueOnce(null).mockResolvedValueOnce(winner);
+
+      await expect(signIn()).resolves.toEqual(exists);
+    });
+
+    it("does not look for a user to link when no user holds the email", async () => {
+      providerRepository.findEnabled.mockResolvedValue([owningProvider]);
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, isNewUser: true });
+      expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+      expect(signInRepository.createAccount).not.toHaveBeenCalled();
+    });
+
+    it("does not look for a user to link when the Account row already exists", async () => {
+      providerRepository.findEnabled.mockResolvedValue([owningProvider]);
+      signInRepository.findUserByAccount.mockResolvedValue(linkedUser);
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 7 } });
+      expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+      expect(signInRepository.createAccount).not.toHaveBeenCalled();
     });
   });
 });
