@@ -3,6 +3,7 @@ export interface OidcLinkedUserDto {
   id: number;
   email: string;
   twoFactorEnabled: boolean;
+  locked: boolean;
 }
 
 /** One identity at one provider: the value of `Account.provider` and the provider's `sub`. */

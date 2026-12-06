@@ -22,8 +22,8 @@ const uniProvider: OidcProviderPublicDto = {
   allowedDomains: [],
 };
 
-const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false };
-const createdUser = { id: 8, email: "ada@uni.edu", twoFactorEnabled: false };
+const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false, locked: false };
+const createdUser = { id: 8, email: "ada@uni.edu", twoFactorEnabled: false, locked: false };
 
 const verifiedClaims = { sub: "sub-123", email: "ada@uni.edu", email_verified: true, name: "Ada Lovelace" };
 
@@ -121,6 +121,14 @@ describe("OidcSignInService", () => {
       expect(signInRepository.findUserByAccount).toHaveBeenCalledWith({
         provider: "oidc-prov_1",
         providerAccountId: "sub-123",
+      });
+
+      it("rejects a linked user that is locked, with no email lookup and no write", async () => {
+        signInRepository.findUserByAccount.mockResolvedValue({ ...linkedUser, locked: true });
+
+        await expect(signIn()).resolves.toEqual({ allowed: false, error: "user-account-locked" });
+        expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
+        expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
       });
     });
 
