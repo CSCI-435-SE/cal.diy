@@ -40,7 +40,8 @@ export type OidcSignInError =
   | "missing-email"
   | "unverified-email"
   | "oidc-account-exists"
-  | "oidc-signup-not-allowed";
+  | "oidc-signup-not-allowed"
+  | "user-account-locked";
 
 export type OidcSignInResult =
   | { allowed: true; user: OidcLinkedUserDto; isNewUser: boolean }
@@ -83,6 +84,8 @@ export class OidcSignInService {
     if (claims.email_verified !== true) return this.reject("unverified-email", provider);
 
     const linkedUser = await this.deps.signInRepository.findUserByAccount({ provider, providerAccountId });
+    // The same code that the password login throws for a locked user (ErrorCode.UserAccountLocked).
+    if (linkedUser?.locked) return this.reject("user-account-locked", provider);
     if (linkedUser) return { allowed: true, user: linkedUser, isNewUser: false };
 
     const existingUserId = await this.deps.signInRepository.findUserIdByEmailIncludeSecondaryEmails(
