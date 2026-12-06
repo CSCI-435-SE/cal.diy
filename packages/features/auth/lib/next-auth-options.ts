@@ -8,6 +8,7 @@ import {
   OUTLOOK_CLIENT_SECRET,
   OUTLOOK_LOGIN_ENABLED,
 } from "@calcom/features/auth/lib/outlook";
+import { getOidcSignInService } from "@calcom/features/auth/oidc/di/OidcSignInService.container";
 import { isOidcProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import { CredentialRepository } from "@calcom/features/credentials/repositories/CredentialRepository";
 import { buildCredentialCreateData } from "@calcom/features/credentials/services/CredentialDataService";
@@ -586,12 +587,79 @@ export const getOptions = ({
         } as JWT;
       }
 
+      const buildTokenForOAuthUser = async (existingUser: {
+        id: number;
+        name: string | null;
+        username: string | null;
+        email: string;
+        avatarUrl: string | null;
+        role: UserPermissionRole;
+        locale: string | null;
+      }) => {
+        const allProfiles = await ProfileRepository.findAllProfilesForUserIncludingMovedUser(existingUser);
+        const { upId } = determineProfile({ profiles: allProfiles, token });
+        log.debug(
+          "callbacks:jwt:accountType:oauth:existingUser",
+          safeStringify({ userId: existingUser.id, upId })
+        );
+        return {
+          ...token,
+          upId,
+          id: existingUser.id,
+          name: existingUser.name,
+          username: existingUser.username,
+          email: existingUser.email,
+          avatarUrl: existingUser.avatarUrl,
+          role: existingUser.role,
+          belongsToActiveTeam: token?.belongsToActiveTeam as boolean,
+          impersonatedBy: token.impersonatedBy,
+          org: token?.org,
+          orgAwareUsername: token.orgAwareUsername,
+          locale: existingUser.locale,
+        } as JWT;
+      };
+
       // The arguments above are from the provider so we need to look up the
       // user based on those values in order to construct a JWT.
       if (account.type === "oauth") {
         log.debug("callbacks:jwt:accountType:oauth", safeStringify({ account }));
         if (!account.provider || !account.providerAccountId) {
           return { ...token, upId: user.profile?.upId ?? token.upId ?? null } as JWT;
+        }
+
+        // An OIDC user is the user that next-auth resolved through the Account row. The lookups below
+        // use identityProviderId and then the email, and neither may decide who an OIDC login is
+        // (#131 criterion 28).
+        if (isOidcProviderId(account.provider)) {
+          const oidcAccount = await prisma.account.findUnique({
+            where: {
+              provider_providerAccountId: {
+                provider: account.provider,
+                providerAccountId: account.providerAccountId,
+              },
+            },
+            select: {
+              user: {
+                select: {
+                  id: true,
+                  name: true,
+                  username: true,
+                  email: true,
+                  avatarUrl: true,
+                  role: true,
+                  locale: true,
+                },
+              },
+            },
+          });
+          // No fallback: a token built from the email would be a session for whoever owns that email.
+          // The id comparison rejects a user that next-auth got from one of its own fallbacks
+          // (link to the session user, create by email) and not from this Account row.
+          const oidcUser = oidcAccount?.user;
+          if (!oidcUser || String(oidcUser.id) !== String(user.id)) {
+            throw new Error("oidc-user-not-found");
+          }
+          return await buildTokenForOAuthUser(oidcUser);
         }
         const idP = getIdentityProvider(account.provider);
 
@@ -750,27 +818,7 @@ export const getOptions = ({
           await updateProfilePhotoMicrosoft(account.access_token, Number(user.id));
         }
 
-        const allProfiles = await ProfileRepository.findAllProfilesForUserIncludingMovedUser(existingUser);
-        const { upId } = determineProfile({ profiles: allProfiles, token });
-        log.debug(
-          "callbacks:jwt:accountType:oauth:existingUser",
-          safeStringify({ userId: existingUser.id, upId })
-        );
-        return {
-          ...token,
-          upId,
-          id: existingUser.id,
-          name: existingUser.name,
-          username: existingUser.username,
-          email: existingUser.email,
-          avatarUrl: existingUser.avatarUrl,
-          role: existingUser.role,
-          belongsToActiveTeam: token?.belongsToActiveTeam as boolean,
-          impersonatedBy: token.impersonatedBy,
-          org: token?.org,
-          orgAwareUsername: token.orgAwareUsername,
-          locale: existingUser.locale,
-        } as JWT;
+        return await buildTokenForOAuthUser(existingUser);
       }
 
       if (account.type === "email") {
@@ -822,14 +870,28 @@ export const getOptions = ({
         account,
       } = params;
 
-      // Temporary until OidcSignInService exists (#131 sub-issue 5b): the shared branches below would
-      // let an OIDC login match or take over an existing account by email (#131 criterion 28).
-      // next-auth runs signIn before it creates or links any account, so refusing here writes nothing.
+      // OIDC logins end here. The shared branches below match users by email and by identityProviderId,
+      // which would let an OIDC login enter or take over an existing account (#131 criterion 28).
       if (account?.provider && isOidcProviderId(account.provider)) {
-        log.warn("callbacks:signIn - OIDC sign-in is not available yet, rejecting login", {
-          provider: account.provider,
-        });
-        return "/auth/error?error=unknown-provider";
+        if (account.type !== "oauth") return "/auth/error?error=unknown-provider";
+        try {
+          const result = await getOidcSignInService().signIn({
+            provider: account.provider,
+            providerAccountId: account.providerAccountId,
+            claims: { ...profile },
+          });
+          if (!result.allowed) return `/auth/error?error=${result.error}`;
+          // The stored email of the linked user, never the email claim of this login.
+          return result.user.twoFactorEnabled ? loginWithTotp(result.user.email) : true;
+        } catch (error) {
+          // next-auth puts the message of a thrown error in the redirect URL, and a database
+          // error message can hold query values.
+          log.error("callbacks:signIn - OIDC sign-in failed", {
+            provider: account.provider,
+            error: error instanceof Error ? error.name : "unknown",
+          });
+          return "/auth/error?error=oidc-sign-in-failed";
+        }
       }
 
       log.debug("callbacks:signin", safeStringify(params));

@@ -1,3 +1,4 @@
+import process from "node:process";
 import { IdentityProvider, UserPermissionRole } from "@calcom/prisma/enums";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ErrorCode } from "./ErrorCode";
@@ -122,6 +123,12 @@ const mockPrismaUserUpdate = vi.fn();
 const mockPrismaTeamFindFirst = vi.fn();
 const mockPrismaSelectedCalendarCreate = vi.fn();
 const mockLinkAccount = vi.fn();
+const mockPrismaAccountFindUnique = vi.fn();
+const mockOidcSignIn = vi.fn();
+
+vi.mock("@calcom/features/auth/oidc/di/OidcSignInService.container", () => ({
+  getOidcSignInService: () => ({ signIn: (...args: unknown[]) => mockOidcSignIn(...args) }),
+}));
 
 vi.mock("@calcom/features/credentials/repositories/CredentialRepository", () => ({
   CredentialRepository: {
@@ -1437,9 +1444,11 @@ describe("requiresTwoFactorSetup in the token and session callbacks", () => {
   });
 });
 
-describe("OIDC providers (#164)", () => {
+describe("OIDC providers (#164, #175)", () => {
   type Options = ReturnType<typeof import("./next-auth-options").getOptions>;
-  type SignInParams = Parameters<NonNullable<NonNullable<Options["callbacks"]>["signIn"]>>[0];
+  type OptionCallbacks = NonNullable<Options["callbacks"]>;
+  type SignInParams = Parameters<NonNullable<OptionCallbacks["signIn"]>>[0];
+  type JwtParams = Parameters<NonNullable<OptionCallbacks["jwt"]>>[0];
   let getOptions: typeof import("./next-auth-options").getOptions;
 
   const baseArgs = { getDubId: () => undefined, getTrackingData: () => ({}) };
@@ -1449,10 +1458,23 @@ describe("OIDC providers (#164)", () => {
     type: "oauth" as const,
     profile: () => ({ id: "kc-user-1" }),
   };
+  const linkedUser = { id: 42, email: "stored@example.com", twoFactorEnabled: false, locked: false };
+  const storedUser = {
+    id: 42,
+    name: "Stored Name",
+    username: "stored-user",
+    email: "stored@example.com",
+    avatarUrl: null,
+    role: UserPermissionRole.USER,
+    locale: "en",
+  };
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    mockGetIdentityProvider.mockImplementation((provider: string) => (provider === "google" ? "GOOGLE" : null));
+    mockGetIdentityProvider.mockImplementation((provider: string) =>
+      provider === "google" ? "GOOGLE" : null
+    );
+    mockOidcSignIn.mockResolvedValue({ allowed: true, user: linkedUser, isNewUser: false });
 
     const prismaModule = await import("@calcom/prisma");
     Object.assign(prismaModule.default.user, {
@@ -1460,32 +1482,172 @@ describe("OIDC providers (#164)", () => {
       create: mockPrismaUserCreate,
       update: mockPrismaUserUpdate,
     });
+    Object.assign(prismaModule.default, { account: { findUnique: mockPrismaAccountFindUnique } });
+    // An account with the same email as the login: every lookup by email would find it.
     mockPrismaUserFindFirst.mockResolvedValue({
       id: 1,
       email: "admin@example.com",
       role: UserPermissionRole.ADMIN,
       identityProvider: IdentityProvider.CAL,
     });
+    mockPrismaAccountFindUnique.mockResolvedValue({ user: storedUser });
+
+    const { ProfileRepository } = await import("@calcom/features/profile/repositories/ProfileRepository");
+    vi.mocked(ProfileRepository.findAllProfilesForUserIncludingMovedUser).mockResolvedValue([
+      { id: 1, upId: "usr-42" },
+    ] as Awaited<ReturnType<typeof ProfileRepository.findAllProfilesForUserIncludingMovedUser>>);
 
     getOptions = (await import("./next-auth-options")).getOptions;
   });
 
-  const runSignIn = (provider: string) =>
+  const runSignIn = (provider: string, type = "oauth") =>
     getOptions(baseArgs).callbacks!.signIn!({
       user: { id: "kc-user-1", name: "Alex Doe", email: "admin@example.com", emailVerified: new Date() },
-      account: { provider, type: "oauth", providerAccountId: "kc-user-1" },
+      account: { provider, type, providerAccountId: "kc-user-1" },
       profile: { sub: "kc-user-1", email: "admin@example.com", email_verified: true },
     } as SignInParams);
 
-  it("rejects every oidc-* sign-in with unknown-provider before any lookup or write", async () => {
-    const result = await runSignIn("oidc-clx123abc");
+  const runJwt = (userId: unknown, provider = "oidc-clx123abc") =>
+    getOptions(baseArgs).callbacks!.jwt!({
+      token: { sub: "42", email: "admin@example.com" },
+      user: { id: userId, email: "admin@example.com", name: "Alex Doe" },
+      account: { provider, type: "oauth", providerAccountId: "kc-user-1" },
+    } as JwtParams);
 
-    expect(result).toBe("/auth/error?error=unknown-provider");
+  const expectNoSharedSignInPath = () => {
     expect(mockGetIdentityProvider).not.toHaveBeenCalled();
     expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
     expect(mockPrismaUserCreate).not.toHaveBeenCalled();
     expect(mockPrismaUserUpdate).not.toHaveBeenCalled();
     expect(mockLinkAccount).not.toHaveBeenCalled();
+  };
+
+  describe("signIn", () => {
+    it("gives the provider id, the subject and the claims to OidcSignInService", async () => {
+      await runSignIn("oidc-clx123abc");
+
+      expect(mockOidcSignIn).toHaveBeenCalledTimes(1);
+      expect(mockOidcSignIn).toHaveBeenCalledWith({
+        provider: "oidc-clx123abc",
+        providerAccountId: "kc-user-1",
+        claims: { sub: "kc-user-1", email: "admin@example.com", email_verified: true },
+      });
+    });
+
+    it("allows the login and uses no shared lookup, write or link", async () => {
+      expect(await runSignIn("oidc-clx123abc")).toBe(true);
+      expectNoSharedSignInPath();
+    });
+
+    it.each([
+      "unknown-provider",
+      "missing-email",
+      "unverified-email",
+      "oidc-account-exists",
+      "oidc-signup-not-allowed",
+      "user-account-locked",
+    ])("sends a rejected login to the error page with the code %s", async (error) => {
+      mockOidcSignIn.mockResolvedValue({ allowed: false, error });
+
+      expect(await runSignIn("oidc-clx123abc")).toBe(`/auth/error?error=${error}`);
+      expectNoSharedSignInPath();
+    });
+
+    it("asks for the TOTP code with the stored email, not the email claim", async () => {
+      mockOidcSignIn.mockResolvedValue({
+        allowed: true,
+        user: { ...linkedUser, twoFactorEnabled: true },
+        isNewUser: false,
+      });
+
+      const result = await runSignIn("oidc-clx123abc");
+
+      expect(result).toBe(`/auth/login?totp=mock-jwt`);
+      const signJwt = (await import("./signJwt")).default;
+      expect(signJwt).toHaveBeenCalledWith({ email: "stored@example.com" });
+      expectNoSharedSignInPath();
+    });
+
+    it("hides the message of a service error and does not fall through", async () => {
+      mockOidcSignIn.mockRejectedValue(new Error("Unique constraint failed: secret@example.com"));
+
+      const result = await runSignIn("oidc-clx123abc");
+
+      expect(result).toBe("/auth/error?error=oidc-sign-in-failed");
+      expectNoSharedSignInPath();
+    });
+
+    it("rejects an oidc-* provider id that is not an OAuth account before the service", async () => {
+      expect(await runSignIn("oidc-clx123abc", "credentials")).toBe("/auth/error?error=unknown-provider");
+      expect(mockOidcSignIn).not.toHaveBeenCalled();
+      expectNoSharedSignInPath();
+    });
+
+    it("does not call the service for other providers", async () => {
+      await runSignIn("google");
+
+      expect(mockOidcSignIn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("jwt", () => {
+    it("builds the token from the user of the Account row", async () => {
+      const token = await runJwt("42");
+
+      expect(mockPrismaAccountFindUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            provider_providerAccountId: { provider: "oidc-clx123abc", providerAccountId: "kc-user-1" },
+          },
+        })
+      );
+      expect(token).toMatchObject({
+        id: 42,
+        email: "stored@example.com",
+        username: "stored-user",
+        name: "Stored Name",
+        role: UserPermissionRole.USER,
+        upId: "usr-42",
+      });
+    });
+
+    it("makes no lookup by identityProviderId or by email", async () => {
+      await runJwt("42");
+
+      expect(mockGetIdentityProvider).not.toHaveBeenCalled();
+      expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    });
+
+    it("throws when the Account row is missing and does not fall back to the email", async () => {
+      mockPrismaAccountFindUnique.mockResolvedValue(null);
+
+      await expect(runJwt("42")).rejects.toThrow("oidc-user-not-found");
+      expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    });
+
+    it("throws when the Account row has no user", async () => {
+      mockPrismaAccountFindUnique.mockResolvedValue({ user: null });
+
+      await expect(runJwt("42")).rejects.toThrow("oidc-user-not-found");
+      expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      "1",
+      "0x2a",
+      " 42 ",
+      "kc-user-1",
+    ])("throws when next-auth gives the user id %j and the Account row belongs to user 42", async (userId) => {
+      await expect(runJwt(userId)).rejects.toThrow("oidc-user-not-found");
+      expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    });
+
+    it("leaves other OAuth providers on the existing identity provider lookup", async () => {
+      await runJwt("1", "google");
+
+      expect(mockGetIdentityProvider).toHaveBeenCalledWith("google");
+      expect(mockPrismaAccountFindUnique).not.toHaveBeenCalled();
+    });
   });
 
   it("still sends other OAuth providers through the existing identity provider lookup", async () => {
