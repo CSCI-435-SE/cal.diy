@@ -7,6 +7,7 @@ const linkedUserSelect = {
   id: true,
   email: true,
   twoFactorEnabled: true,
+  locked: true,
 } satisfies Prisma.UserSelect;
 
 export class PrismaOidcSignInRepository {
