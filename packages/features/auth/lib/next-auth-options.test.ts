@@ -1458,7 +1458,7 @@ describe("OIDC providers (#164, #175)", () => {
     type: "oauth" as const,
     profile: () => ({ id: "kc-user-1" }),
   };
-  const linkedUser = { id: 42, email: "stored@example.com", twoFactorEnabled: false };
+  const linkedUser = { id: 42, email: "stored@example.com", twoFactorEnabled: false, locked: false };
   const storedUser = {
     id: 42,
     name: "Stored Name",
@@ -1545,6 +1545,7 @@ describe("OIDC providers (#164, #175)", () => {
       "unverified-email",
       "oidc-account-exists",
       "oidc-signup-not-allowed",
+      "user-account-locked",
     ])("sends a rejected login to the error page with the code %s", async (error) => {
       mockOidcSignIn.mockResolvedValue({ allowed: false, error });
 
