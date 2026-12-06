@@ -1,0 +1,176 @@
+import type { PrismaClient } from "@calcom/prisma";
+import { Prisma } from "@calcom/prisma/client";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PrismaOidcSignInRepository } from "./PrismaOidcSignInRepository";
+
+const prismaMock = {
+  account: { findUnique: vi.fn() },
+  user: { findFirst: vi.fn(), create: vi.fn() },
+};
+
+const repository = new PrismaOidcSignInRepository(prismaMock as unknown as PrismaClient);
+
+function prismaError(code: string) {
+  return new Prisma.PrismaClientKnownRequestError("failed", { code, clientVersion: "test" });
+}
+
+const accountKey = { provider: "oidc-prov_1", providerAccountId: "sub-123" };
+const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false };
+const newUser = {
+  ...accountKey,
+  email: "ada@uni.edu",
+  name: "Ada Lovelace",
+  username: "ada-lovelace-x1y2z3",
+};
+
+beforeEach(() => {
+  vi.resetAllMocks();
+});
+
+describe("PrismaOidcSignInRepository", () => {
+  describe("findUserByAccount (#175 criteria 8 and 16)", () => {
+    it("looks the user up by the provider and the sub together, and by nothing else", async () => {
+      prismaMock.account.findUnique.mockResolvedValue({ user: linkedUser });
+
+      await repository.findUserByAccount(accountKey);
+
+      expect(prismaMock.account.findUnique.mock.calls[0][0].where).toEqual({
+        provider_providerAccountId: { provider: "oidc-prov_1", providerAccountId: "sub-123" },
+      });
+      expect(prismaMock.user.findFirst).not.toHaveBeenCalled();
+    });
+
+    it("returns the user that owns the Account row", async () => {
+      prismaMock.account.findUnique.mockResolvedValue({ user: linkedUser });
+
+      await expect(repository.findUserByAccount(accountKey)).resolves.toEqual({
+        id: 7,
+        email: "ada@uni.edu",
+        twoFactorEnabled: false,
+      });
+    });
+
+    it("returns null when no Account row has this provider and sub", async () => {
+      prismaMock.account.findUnique.mockResolvedValue(null);
+
+      await expect(repository.findUserByAccount(accountKey)).resolves.toBeNull();
+    });
+
+    it("selects only the id, the email and the 2FA state of the user", async () => {
+      prismaMock.account.findUnique.mockResolvedValue(null);
+
+      await repository.findUserByAccount(accountKey);
+
+      const { select } = prismaMock.account.findUnique.mock.calls[0][0];
+      expect(select).toEqual({ user: { select: { id: true, email: true, twoFactorEnabled: true } } });
+    });
+  });
+
+  describe("findUserIdByEmailIncludeSecondaryEmails (#175 criterion 9)", () => {
+    it("matches the primary email or a secondary email", async () => {
+      prismaMock.user.findFirst.mockResolvedValue(null);
+
+      await repository.findUserIdByEmailIncludeSecondaryEmails("ada@uni.edu");
+
+      const args = prismaMock.user.findFirst.mock.calls[0][0];
+      expect(args.where).toEqual({
+        OR: [{ email: "ada@uni.edu" }, { secondaryEmails: { some: { email: "ada@uni.edu" } } }],
+      });
+      expect(args.select).toEqual({ id: true });
+    });
+
+    it("returns the id of the user that holds the email", async () => {
+      prismaMock.user.findFirst.mockResolvedValue({ id: 42 });
+
+      await expect(repository.findUserIdByEmailIncludeSecondaryEmails("ada@uni.edu")).resolves.toBe(42);
+    });
+
+    it("returns null when no user holds the email", async () => {
+      prismaMock.user.findFirst.mockResolvedValue(null);
+
+      await expect(repository.findUserIdByEmailIncludeSecondaryEmails("ada@uni.edu")).resolves.toBeNull();
+    });
+  });
+
+  describe("createUserWithAccount (#175 criteria 12 and 13)", () => {
+    it("creates the user as an OIDC user with a verified email and no identityProviderId", async () => {
+      prismaMock.user.create.mockResolvedValue(linkedUser);
+
+      await repository.createUserWithAccount(newUser);
+
+      const { data } = prismaMock.user.create.mock.calls[0][0];
+      expect(data.email).toBe("ada@uni.edu");
+      expect(data.name).toBe("Ada Lovelace");
+      expect(data.username).toBe("ada-lovelace-x1y2z3");
+      expect(data.identityProvider).toBe("OIDC");
+      expect(data.identityProviderId).toBeNull();
+      expect(data.emailVerified).toBeInstanceOf(Date);
+      expect(data.creationSource).toBe("WEBAPP");
+    });
+
+    it("creates the Account row in the same write, for the provider and the sub", async () => {
+      prismaMock.user.create.mockResolvedValue(linkedUser);
+
+      await repository.createUserWithAccount(newUser);
+
+      expect(prismaMock.user.create).toHaveBeenCalledTimes(1);
+      expect(prismaMock.user.create.mock.calls[0][0].data.accounts).toEqual({
+        create: {
+          type: "oauth",
+          provider: "oidc-prov_1",
+          providerAccountId: "sub-123",
+          providerEmail: "ada@uni.edu",
+        },
+      });
+    });
+
+    it("stores no access token, refresh token or ID token on the Account row", async () => {
+      prismaMock.user.create.mockResolvedValue(linkedUser);
+
+      await repository.createUserWithAccount(newUser);
+
+      const account = prismaMock.user.create.mock.calls[0][0].data.accounts.create;
+      expect(account).not.toHaveProperty("access_token");
+      expect(account).not.toHaveProperty("refresh_token");
+      expect(account).not.toHaveProperty("id_token");
+    });
+
+    it("does not join the user to an organization or a team", async () => {
+      prismaMock.user.create.mockResolvedValue(linkedUser);
+
+      await repository.createUserWithAccount(newUser);
+
+      const { data } = prismaMock.user.create.mock.calls[0][0];
+      expect(data).not.toHaveProperty("organization");
+      expect(data).not.toHaveProperty("teams");
+    });
+
+    it("returns the id, the email and the 2FA state of the new user", async () => {
+      prismaMock.user.create.mockResolvedValue(linkedUser);
+
+      await expect(repository.createUserWithAccount(newUser)).resolves.toEqual({
+        id: 7,
+        email: "ada@uni.edu",
+        twoFactorEnabled: false,
+      });
+      expect(prismaMock.user.create.mock.calls[0][0].select).toEqual({
+        id: true,
+        email: true,
+        twoFactorEnabled: true,
+      });
+    });
+
+    it("returns null when a unique value is already taken", async () => {
+      prismaMock.user.create.mockRejectedValue(prismaError("P2002"));
+
+      await expect(repository.createUserWithAccount(newUser)).resolves.toBeNull();
+    });
+
+    it("passes every other database error on", async () => {
+      const failure = prismaError("P1001");
+      prismaMock.user.create.mockRejectedValue(failure);
+
+      await expect(repository.createUserWithAccount(newUser)).rejects.toBe(failure);
+    });
+  });
+});
