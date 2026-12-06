@@ -6,6 +6,7 @@ import { PrismaOidcSignInRepository } from "./PrismaOidcSignInRepository";
 const prismaMock = {
   account: { findUnique: vi.fn(), create: vi.fn() },
   user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
+  secondaryEmail: { findUnique: vi.fn() },
 };
 
 const repository = new PrismaOidcSignInRepository(prismaMock as unknown as PrismaClient);
@@ -103,6 +104,7 @@ describe("PrismaOidcSignInRepository", () => {
       locked: false,
       role: "ADMIN",
       emailVerified: new Date("2026-01-01T00:00:00Z"),
+      accounts: [],
     };
 
     it("matches the primary email only", async () => {
@@ -123,6 +125,15 @@ describe("PrismaOidcSignInRepository", () => {
         locked: false,
         role: "ADMIN",
         emailVerified: true,
+        hasOidcAccount: false,
+      });
+    });
+
+    it("reports a user that has an Account row of an OIDC provider", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({ ...row, accounts: [{ id: "acc_1" }] });
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toMatchObject({
+        hasOidcAccount: true,
       });
     });
 
@@ -152,7 +163,26 @@ describe("PrismaOidcSignInRepository", () => {
         locked: true,
         role: true,
         emailVerified: true,
+        accounts: { where: { provider: { startsWith: "oidc-" } }, select: { id: true }, take: 1 },
       });
+    });
+  });
+
+  describe("findUserIdBySecondaryEmail (#176, #131 criterion 27a)", () => {
+    it("returns the id of the user that has the address as a secondary email", async () => {
+      prismaMock.secondaryEmail.findUnique.mockResolvedValue({ userId: 43 });
+
+      await expect(repository.findUserIdBySecondaryEmail("ada@uni.edu")).resolves.toBe(43);
+      expect(prismaMock.secondaryEmail.findUnique.mock.calls[0][0]).toEqual({
+        where: { email: "ada@uni.edu" },
+        select: { userId: true },
+      });
+    });
+
+    it("returns null when no secondary email row has the address", async () => {
+      prismaMock.secondaryEmail.findUnique.mockResolvedValue(null);
+
+      await expect(repository.findUserIdBySecondaryEmail("ada@uni.edu")).resolves.toBeNull();
     });
   });
 

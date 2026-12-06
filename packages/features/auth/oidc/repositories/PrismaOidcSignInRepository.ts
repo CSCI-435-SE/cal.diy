@@ -16,6 +16,8 @@ const linkedUserSelect = {
   locked: true,
 } satisfies Prisma.UserSelect;
 
+const OIDC_ACCOUNT_PROVIDER_PREFIX = "oidc-";
+
 export class PrismaOidcSignInRepository {
   constructor(private prismaClient: PrismaClient) {}
 
@@ -43,7 +45,16 @@ export class PrismaOidcSignInRepository {
   async findUserByEmail(email: string): Promise<OidcLinkCandidateDto | null> {
     const user = await this.prismaClient.user.findUnique({
       where: { email },
-      select: { ...linkedUserSelect, role: true, emailVerified: true },
+      select: {
+        ...linkedUserSelect,
+        role: true,
+        emailVerified: true,
+        accounts: {
+          where: { provider: { startsWith: OIDC_ACCOUNT_PROVIDER_PREFIX } },
+          select: { id: true },
+          take: 1,
+        },
+      },
     });
     if (!user) return null;
     return {
@@ -53,7 +64,16 @@ export class PrismaOidcSignInRepository {
       locked: user.locked,
       role: user.role,
       emailVerified: user.emailVerified !== null,
+      hasOidcAccount: user.accounts.length > 0,
     };
+  }
+
+  async findUserIdBySecondaryEmail(email: string): Promise<number | null> {
+    const secondaryEmail = await this.prismaClient.secondaryEmail.findUnique({
+      where: { email },
+      select: { userId: true },
+    });
+    return secondaryEmail?.userId ?? null;
   }
 
   /**

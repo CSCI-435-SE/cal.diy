@@ -16,6 +16,7 @@ const log = logger.getSubLogger({ prefix: ["auth", "oidc", "OidcSignInService"] 
 
 const DISABLE_SIGNUP_FEATURE = "disable-signup";
 const USERNAME_SUFFIX_LENGTH = 6;
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 
 function readText(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -23,14 +24,26 @@ function readText(value: unknown): string | null {
   return text.length > 0 ? text : null;
 }
 
-function readEmail(
-  claims: Record<string, unknown>
-): { email: string; localPart: string; domain: string } | null {
-  const email = readText(claims.email)?.toLowerCase();
-  if (!email) return null;
+interface OidcEmailAddress {
+  email: string;
+  localPart: string;
+  domain: string;
+  /** False when the claim, before it was lower-cased, had a character outside printable ASCII. */
+  isAscii: boolean;
+}
+
+function readEmail(claims: Record<string, unknown>): OidcEmailAddress | null {
+  const claim = readText(claims.email);
+  if (!claim) return null;
+  const email = claim.toLowerCase();
   const at = email.lastIndexOf("@");
   if (at < 1 || at === email.length - 1) return null;
-  return { email, localPart: email.slice(0, at), domain: email.slice(at + 1) };
+  return {
+    email,
+    localPart: email.slice(0, at),
+    domain: email.slice(at + 1),
+    isAscii: PRINTABLE_ASCII.test(claim),
+  };
 }
 
 function isDomainAllowed(provider: OidcProviderPublicDto, domain: string): boolean {
@@ -46,10 +59,22 @@ type OidcSignInProvider = OidcProviderPublicDto & { ownedDomains?: string[] };
  * The auto-link rule (#131 criterion 27a, ADR-004). The caller has already checked that the
  * provider verified the email.
  */
-function canAutoLink(provider: OidcSignInProvider, domain: string, candidate: OidcLinkCandidateDto): boolean {
+function canAutoLink(
+  provider: OidcSignInProvider,
+  address: OidcEmailAddress,
+  candidate: OidcLinkCandidateDto
+): boolean {
+  // Lower-casing maps some non-ASCII letters to ASCII ones (the Kelvin sign becomes "k"), so a
+  // claim with such a letter could equal the stored email of another person.
+  if (!address.isAscii) return false;
   const ownedDomains = provider.ownedDomains ?? [];
-  if (!ownedDomains.some((owned) => owned.trim().toLowerCase() === domain)) return false;
-  if (candidate.role === "ADMIN") return false;
+  if (!ownedDomains.some((owned) => owned.trim().toLowerCase() === address.domain)) return false;
+  // Only the plain role links, so that a role added later does not link by default.
+  if (candidate.role !== "USER") return false;
+  // A user that already has an OIDC login does not get a second one by email. At the same provider
+  // it would give the account to a person who received a reused address. At another provider it
+  // would link to an account whose email only that provider vouched for.
+  if (candidate.hasOidcAccount) return false;
   // An account whose own email was never verified can belong to a person who registered with the
   // address of somebody else and still knows the password (#176, question 5).
   return candidate.emailVerified;
@@ -83,6 +108,7 @@ export interface IOidcSignInServiceDeps {
     | "findUserByAccount"
     | "findUserIdByEmailIncludeSecondaryEmails"
     | "findUserByEmail"
+    | "findUserIdBySecondaryEmail"
     | "createAccount"
     | "createUserWithAccount"
   >;
@@ -117,7 +143,7 @@ export class OidcSignInService {
       address.email
     );
     if (existingUserId !== null) {
-      return this.linkExistingUser(oidcProvider, { provider, providerAccountId }, address, existingUserId);
+      return this.linkExistingUser(oidcProvider, { provider, providerAccountId }, address);
     }
 
     if (await this.isSignupDisabledSiteWide()) return this.reject("oidc-signup-not-allowed", provider);
@@ -142,20 +168,17 @@ export class OidcSignInService {
   private async linkExistingUser(
     oidcProvider: OidcSignInProvider,
     accountKey: OidcAccountKeyDto,
-    address: { email: string; domain: string },
-    existingUserId: number
+    address: OidcEmailAddress
   ): Promise<OidcSignInResult> {
     const { provider } = accountKey;
     // Only the primary email can link. A secondary email can be an address that its user never proved.
     const candidate = await this.deps.signInRepository.findUserByEmail(address.email);
-    // A different id means that two users hold the address, so the email does not name one user.
-    if (
-      !candidate ||
-      candidate.id !== existingUserId ||
-      !canAutoLink(oidcProvider, address.domain, candidate)
-    ) {
+    if (!candidate || !canAutoLink(oidcProvider, address, candidate)) {
       return this.reject("oidc-account-exists", provider);
     }
+    // A secondary email row with the address means that the email does not name one user.
+    const secondaryEmailUserId = await this.deps.signInRepository.findUserIdBySecondaryEmail(address.email);
+    if (secondaryEmailUserId !== null) return this.reject("oidc-account-exists", provider);
     // After the link conditions, so that only a login that could link learns the lock state.
     if (candidate.locked) return this.reject("user-account-locked", provider);
 

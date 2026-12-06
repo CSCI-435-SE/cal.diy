@@ -7,6 +7,7 @@ const signInRepository = {
   findUserByAccount: vi.fn(),
   findUserIdByEmailIncludeSecondaryEmails: vi.fn(),
   findUserByEmail: vi.fn(),
+  findUserIdBySecondaryEmail: vi.fn(),
   createAccount: vi.fn(),
   createUserWithAccount: vi.fn(),
 };
@@ -35,6 +36,7 @@ const existingUser = {
   locked: false,
   role: "USER" as const,
   emailVerified: true,
+  hasOidcAccount: false,
 };
 
 const verifiedClaims = { sub: "sub-123", email: "ada@uni.edu", email_verified: true, name: "Ada Lovelace" };
@@ -74,6 +76,7 @@ beforeEach(() => {
   signInRepository.findUserByAccount.mockResolvedValue(null);
   signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(null);
   signInRepository.findUserByEmail.mockResolvedValue(null);
+  signInRepository.findUserIdBySecondaryEmail.mockResolvedValue(null);
   signInRepository.createAccount.mockResolvedValue(true);
   signInRepository.createUserWithAccount.mockResolvedValue(createdUser);
   featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(false);
@@ -416,11 +419,56 @@ describe("OidcSignInService", () => {
       expectNoWrite();
     });
 
-    it("does not link when two users hold the address", async () => {
-      givenLinkableUser({ id: 43 });
+    it.each([
+      ["another user", 43],
+      ["the same user", 42],
+    ])("does not link when %s also holds the address as a secondary email", async (_case, userId) => {
+      givenLinkableUser();
+      signInRepository.findUserIdBySecondaryEmail.mockResolvedValue(userId);
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expect(signInRepository.findUserIdBySecondaryEmail).toHaveBeenCalledWith("ada@uni.edu");
+      expectNoWrite();
+    });
+
+    it("does not link a user that already has an OIDC login, at this provider or another", async () => {
+      givenLinkableUser({ hasOidcAccount: true });
 
       await expect(signIn()).resolves.toEqual(exists);
       expectNoWrite();
+    });
+
+    it("does not link a role that is not the plain user role", async () => {
+      givenLinkableUser({ role: "OWNER" as "ADMIN" });
+
+      await expect(signIn()).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("does not link an email with a letter that lower-cases to an ASCII letter", async () => {
+      givenLinkableUser();
+
+      // U+212A, the Kelvin sign, becomes "k" in lower case.
+      await expect(
+        signIn({ ...verifiedClaims, email: "ada@uni.edu".replace("a@", "a\u212A@") })
+      ).resolves.toEqual(exists);
+      expectNoWrite();
+    });
+
+    it("looks the user up and links with the trimmed, lower-cased email", async () => {
+      givenLinkableUser();
+
+      await signIn({ ...verifiedClaims, email: "  Ada@Uni.EDU " });
+
+      expect(signInRepository.findUserByEmail).toHaveBeenCalledWith("ada@uni.edu");
+      expect(signInRepository.createAccount.mock.calls[0][0].email).toBe("ada@uni.edu");
+    });
+
+    it("passes a database error from the write on, and does not allow the login", async () => {
+      givenLinkableUser();
+      signInRepository.createAccount.mockRejectedValue(new Error("connection lost"));
+
+      await expect(signIn()).rejects.toThrow("connection lost");
     });
 
     it("rejects a locked user that could link, and writes nothing", async () => {
@@ -457,7 +505,6 @@ describe("OidcSignInService", () => {
       signInRepository.createAccount.mockResolvedValue(false);
       signInRepository.findUserByAccount.mockResolvedValueOnce(null).mockResolvedValueOnce(linkedUser);
       signInRepository.findUserByEmail.mockResolvedValue({ ...existingUser, id: 7 });
-      signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(7);
 
       await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 7 }, isNewUser: false });
     });

@@ -10,6 +10,8 @@ export interface OidcLinkedUserDto {
 export interface OidcLinkCandidateDto extends OidcLinkedUserDto {
   role: "USER" | "ADMIN";
   emailVerified: boolean;
+  /** True when the user has an Account row of any OIDC provider. */
+  hasOidcAccount: boolean;
 }
 
 /** One identity at one provider: the value of `Account.provider` and the provider's `sub`. */
