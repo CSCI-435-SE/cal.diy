@@ -15,6 +15,10 @@ export const NEXTAUTH_TO_IDENTITY_PROVIDER: Record<string, IdentityProvider> = {
 /**
  * Get IdentityProvider enum from NextAuth provider name.
  * Returns null for unknown providers so callers can reject the login gracefully.
+ *
+ * Do not add the dynamic `oidc-*` provider ids. A mapped value sends a login to the lookups by
+ * identityProviderId and by email in the signIn and jwt callbacks, and an OIDC user must be
+ * found only through its Account row (#131 criterion 28).
  */
 export const getIdentityProvider = (nextAuthProvider: string): IdentityProvider | null => {
   return NEXTAUTH_TO_IDENTITY_PROVIDER[nextAuthProvider] ?? null;

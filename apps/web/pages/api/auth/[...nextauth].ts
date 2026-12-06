@@ -1,19 +1,21 @@
+import process from "node:process";
+import { getOptions } from "@calcom/features/auth/lib/next-auth-options";
+import { getOidcProviderRepository } from "@calcom/features/auth/oidc/di/OidcProviderRepository.container";
+import { loadOidcNextAuthProviders } from "@calcom/features/auth/oidc/lib/loadOidcNextAuthProviders";
+import { getTrackingFromCookies } from "@calcom/lib/tracking";
 import type { NextApiRequest, NextApiResponse } from "next";
 import NextAuth from "next-auth";
 
-import { getOptions } from "@calcom/features/auth/lib/next-auth-options";
-import {
-  emptyOidcProviderSource,
-  loadOidcNextAuthProviders,
-} from "@calcom/features/auth/oidc/lib/loadOidcNextAuthProviders";
-import { getTrackingFromCookies } from "@calcom/lib/tracking";
-
 // pass req to NextAuth: https://github.com/nextauthjs/next-auth/discussions/469
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
-  // Loaded per request so admin changes apply without a restart (ADR-001). The source stays empty
-  // until the OIDC provider repository from #136 is merged; then pass getOidcProviderRepository() here.
+  // Loaded per request so admin changes apply without a restart (ADR-001).
+  // The repository is resolved inside the calls, so that a failure to build it is handled by the
+  // loader (which leaves OIDC out) and does not break every other sign-in method.
   const dynamicProviders = await loadOidcNextAuthProviders(
-    emptyOidcProviderSource,
+    {
+      findEnabled: async () => getOidcProviderRepository().findEnabled(),
+      findByIdWithEncryptedSecret: async (id) => getOidcProviderRepository().findByIdWithEncryptedSecret(id),
+    },
     process.env.CALENDSO_ENCRYPTION_KEY
   );
 
