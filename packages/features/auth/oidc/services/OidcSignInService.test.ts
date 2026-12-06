@@ -122,14 +122,14 @@ describe("OidcSignInService", () => {
         provider: "oidc-prov_1",
         providerAccountId: "sub-123",
       });
+    });
 
-      it("rejects a linked user that is locked, with no email lookup and no write", async () => {
-        signInRepository.findUserByAccount.mockResolvedValue({ ...linkedUser, locked: true });
+    it("rejects a linked user that is locked, with no email lookup and no write", async () => {
+      signInRepository.findUserByAccount.mockResolvedValue({ ...linkedUser, locked: true });
 
-        await expect(signIn()).resolves.toEqual({ allowed: false, error: "user-account-locked" });
-        expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
-        expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
-      });
+      await expect(signIn()).resolves.toEqual({ allowed: false, error: "user-account-locked" });
+      expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
     });
 
     it("does not look a returning user up by email and does not write", async () => {
