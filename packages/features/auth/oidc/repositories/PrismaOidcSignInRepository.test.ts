@@ -15,7 +15,7 @@ function prismaError(code: string) {
 }
 
 const accountKey = { provider: "oidc-prov_1", providerAccountId: "sub-123" };
-const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false };
+const linkedUser = { id: 7, email: "ada@uni.edu", twoFactorEnabled: false, locked: false };
 const newUser = {
   ...accountKey,
   email: "ada@uni.edu",
@@ -47,6 +47,7 @@ describe("PrismaOidcSignInRepository", () => {
         id: 7,
         email: "ada@uni.edu",
         twoFactorEnabled: false,
+        locked: false,
       });
     });
 
@@ -62,7 +63,9 @@ describe("PrismaOidcSignInRepository", () => {
       await repository.findUserByAccount(accountKey);
 
       const { select } = prismaMock.account.findUnique.mock.calls[0][0];
-      expect(select).toEqual({ user: { select: { id: true, email: true, twoFactorEnabled: true } } });
+      expect(select).toEqual({
+        user: { select: { id: true, email: true, twoFactorEnabled: true, locked: true } },
+      });
     });
   });
 
@@ -145,18 +148,20 @@ describe("PrismaOidcSignInRepository", () => {
       expect(data).not.toHaveProperty("teams");
     });
 
-    it("returns the id, the email and the 2FA state of the new user", async () => {
+    it("returns the id, the email, the 2FA state and the lock state of the new user", async () => {
       prismaMock.user.create.mockResolvedValue(linkedUser);
 
       await expect(repository.createUserWithAccount(newUser)).resolves.toEqual({
         id: 7,
         email: "ada@uni.edu",
         twoFactorEnabled: false,
+        locked: false,
       });
       expect(prismaMock.user.create.mock.calls[0][0].select).toEqual({
         id: true,
         email: true,
         twoFactorEnabled: true,
+        locked: true,
       });
     });
 
