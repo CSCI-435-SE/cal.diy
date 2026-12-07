@@ -123,7 +123,11 @@ export default function Login({
     })
     // Passthrough other fields like totpCode
     .passthrough();
-  const methods = useForm<LoginValues>({ resolver: zodResolver(formSchema) });
+  // The email field never mounts in the TOTP-only state, so its value has to come from here.
+  const methods = useForm<LoginValues>({
+    resolver: zodResolver(formSchema),
+    defaultValues: totpEmail ? { email: totpEmail } : undefined,
+  });
   const { register, formState } = methods;
   const [twoFactorRequired, setTwoFactorRequired] = useState(!!totpEmail || false);
   const [twoFactorLostAccess, setTwoFactorLostAccess] = useState(false);
@@ -161,8 +165,10 @@ export default function Login({
     setErrorMessage(null);
     setSignInErrorCode(null);
     // telemetry.event(telemetryEventTypes.login, collectPageParameters());
+    const totpToken = totpEmail ? searchParams?.get("totp") : null;
     const res = await signIn<"credentials">("credentials", {
       ...values,
+      ...(totpToken && { totpToken }),
       callbackUrl,
       redirect: false,
     });

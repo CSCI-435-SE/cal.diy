@@ -191,6 +191,12 @@ vi.mock("./signJwt", () => ({
   default: vi.fn().mockResolvedValue("mock-jwt"),
 }));
 
+const mockVerifyJwt = vi.fn();
+
+vi.mock("./verifyJwt", () => ({
+  default: (...args: unknown[]) => mockVerifyJwt(...args),
+}));
+
 vi.mock("./dub", () => ({
   dub: { track: { lead: vi.fn() } },
 }));
@@ -337,6 +343,138 @@ describe("CredentialsProvider authorize", () => {
           totpCode: "123456",
         } as any)
       ).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+  });
+
+  describe("TOTP step after an identity-provider login", () => {
+    const originalKey = process.env.CALENDSO_ENCRYPTION_KEY;
+
+    beforeEach(async () => {
+      process.env.CALENDSO_ENCRYPTION_KEY = "test";
+      const { symmetricDecrypt } = await import("@calcom/lib/crypto");
+      vi.mocked(symmetricDecrypt).mockReturnValue("a".repeat(32));
+      mockVerifyJwt.mockResolvedValue({ payload: { email: "test@example.com" } });
+    });
+
+    afterEach(() => {
+      process.env.CALENDSO_ENCRYPTION_KEY = originalKey;
+    });
+
+    type Credentials = Parameters<typeof authorizeCredentials>[0];
+
+    const createTwoFactorUser = (overrides: Parameters<typeof createMockUser>[0] = {}) =>
+      createMockUser({ twoFactorEnabled: true, twoFactorSecret: "encrypted_secret", ...overrides });
+
+    // What login-view sends after the provider redirect: no password, just the code and the signed token
+    const submitCode = (totpToken?: string) =>
+      authorizeCredentials({
+        email: "test@example.com",
+        totpCode: "123456",
+        ...(totpToken && { totpToken }),
+      } as Credentials);
+
+    it("signs in a Google user with no password when the token and the code are valid", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(
+        createTwoFactorUser({ password: null, identityProvider: IdentityProvider.GOOGLE })
+      );
+
+      const result = await submitCode("signed-token");
+
+      expect(mockVerifyJwt).toHaveBeenCalledWith("signed-token");
+      expect(result?.email).toBe("test@example.com");
+    });
+
+    it("signs in a user who has a password without asking for it again", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      const result = await submitCode("signed-token");
+
+      expect(verifyPassword).not.toHaveBeenCalled();
+      expect(result?.email).toBe("test@example.com");
+    });
+
+    it("rejects a wrong code even with a valid token", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(
+        createTwoFactorUser({ password: null, identityProvider: IdentityProvider.GOOGLE })
+      );
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectTwoFactorCode);
+    });
+
+    it("rejects a valid token with no code", async () => {
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(
+        authorizeCredentials({ email: "test@example.com", totpToken: "signed-token" } as Credentials)
+      ).rejects.toThrow(ErrorCode.SecondFactorRequired);
+    });
+
+    it("rejects an email and a valid code without a token for a user with a password", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode()).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a token that was signed for another email", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockVerifyJwt.mockResolvedValue({ payload: { email: "attacker@example.com" } });
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a token that fails verification (forged, tampered or expired)", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockVerifyJwt.mockRejectedValue(new Error("JWTExpired"));
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a valid token for a user without 2FA, so the token alone never signs anyone in", async () => {
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createMockUser({ password: null }));
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("still checks the password for a password login with 2FA", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(
+        authorizeCredentials({ email: "test@example.com", password: "wrong", totpCode: "123456", backupCode: "" })
+      ).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+      expect(mockVerifyJwt).not.toHaveBeenCalled();
+    });
+
+    it("signs in a password login with 2FA when the password and the code are valid", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      const result = await authorizeCredentials({
+        email: "test@example.com",
+        password: "password123",
+        totpCode: "123456",
+        backupCode: "",
+      });
+
+      expect(verifyPassword).toHaveBeenCalledWith("password123", "$2a$10$hashedpassword");
+      expect(result?.email).toBe("test@example.com");
     });
   });
 
