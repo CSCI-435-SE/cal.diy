@@ -84,6 +84,8 @@ Option 3 with option 2 as the fallback, and no auto-link for `ADMIN` accounts. S
 
 Course staff answer, 2026-11-12: "auto-link only when the email is verified and the admin marked the provider as owning that domain. Otherwise reject and let the user link it from settings. Never auto-link admin accounts." That is option 3 with option 2 as the fallback, as proposed. Sprint 3 keeps option 2 for every match (criterion 27). Sprint 4 adds the auto-link (criterion 27a, sub-issue 7). The owned-domain list is a separate field from the sign-up "allowed email domains" (ADR-011).
 
+Sprint 4 change, 2026-12-06 (sub-issue 7, #176): the team made the auto-link stricter than the staff answer, with four more conditions in criterion 27a. The reasons: an existing account whose own email was never verified can belong to a person who registered with somebody else's address and still knows the password; a secondary email can be an address that its user never proved; a user who already has an OIDC login can be the old holder of a reused address, or an account whose email only the first provider vouched for; and lower-casing can map a non-ASCII letter to an ASCII one. Each extra condition only rejects more logins, and a rejected user links from Settings (sub-issue 8). Criterion 30 changes to match.
+
 Invited users (course staff Q8) are a separate rule: a verified login with the invited email accepts the invite (criterion 29). It does not need the owned-domain list, because the admin or team chose that exact email.
 
 ### Consequences
