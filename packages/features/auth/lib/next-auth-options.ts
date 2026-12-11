@@ -151,7 +151,9 @@ const checkIfUserShouldBelongToOrg = async (idP: IdentityProvider, email: string
  * Extracted for testability
  */
 export async function authorizeCredentials(
-  credentials: Record<"email" | "password" | "totpCode" | "backupCode", string> | undefined
+  credentials:
+    | (Record<"email" | "password" | "totpCode" | "backupCode", string> & { totpToken?: string })
+    | undefined
 ): Promise<User | null> {
   log.debug("CredentialsProvider:credentials:authorize", safeStringify({ credentials }));
   if (!credentials) {
@@ -177,15 +179,26 @@ export async function authorizeCredentials(
     identifier: hashEmail(user.email),
   });
 
-  // Users without a password must use their identity provider (Google/SAML) to login
-  if (!user.password?.hash) {
-    throw new Error(ErrorCode.IncorrectEmailPassword);
-  }
+  if (credentials.totpToken) {
+    // The token from loginWithTotp proves an identity-provider login and stands in for the password,
+    // so it is only accepted for its own email and only when a second factor is checked below.
+    const tokenEmail = await (await import("./verifyJwt"))
+      .default(credentials.totpToken)
+      .then(({ payload }) => payload.email)
+      .catch(() => null);
+    if (!user.twoFactorEnabled || tokenEmail !== user.email) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
+  } else {
+    // Users without a password must use their identity provider (Google/SAML) to login
+    if (!user.password?.hash) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
 
-  // Always verify password for users who have one
-  const isCorrectPassword = await verifyPassword(credentials.password, user.password.hash);
-  if (!isCorrectPassword) {
-    throw new Error(ErrorCode.IncorrectEmailPassword);
+    const isCorrectPassword = await verifyPassword(credentials.password, user.password.hash);
+    if (!isCorrectPassword) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
   }
 
   if (user.twoFactorEnabled && credentials.backupCode) {
@@ -259,7 +272,7 @@ export async function authorizeCredentials(
     }
 
     // User's password is valid and two-factor authentication is enabled
-    if (isPasswordValid(credentials.password, false, true) && user.twoFactorEnabled) return role;
+    if (isPasswordValid(credentials.password ?? "", false, true) && user.twoFactorEnabled) return role;
     // Code is running in a development environment
     if (isENVDev) return role;
     // By this point it is an ADMIN without valid security conditions
@@ -273,7 +286,7 @@ export async function authorizeCredentials(
   };
 
   if (role === "INACTIVE_ADMIN") {
-    const passwordValid = isPasswordValid(credentials.password, false, true);
+    const passwordValid = isPasswordValid(credentials.password ?? "", false, true);
     const has2FA = user.twoFactorEnabled;
 
     let reason: "both" | "password" | "2fa";
