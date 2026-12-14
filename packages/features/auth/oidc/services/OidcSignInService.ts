@@ -1,7 +1,6 @@
 import process from "node:process";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import type { PrismaOidcSignInRepository } from "@calcom/features/auth/oidc/repositories/PrismaOidcSignInRepository";
-import { createOrUpdateMemberships } from "@calcom/features/auth/signup/utils/createOrUpdateMemberships";
 import type { IFeatureRepository } from "@calcom/features/flags/repositories/PrismaFeatureRepository";
 import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
 import type {
@@ -94,7 +93,10 @@ function isInvited(address: OidcEmailAddress, candidate: OidcLinkCandidateDto): 
   // The same reason as in canAutoLink: a lower-cased claim can equal the email of another person.
   if (!address.isAscii) return false;
   if (candidate.role !== "USER") return false;
-  if (candidate.hasOidcAccount || candidate.twoFactorEnabled) return false;
+  // A user that an admin added for Google or SAML has no password and no username either, and a
+  // login through that provider leaves the email unverified.
+  if (candidate.identityProvider !== "CAL" || candidate.hasAccount) return false;
+  if (candidate.twoFactorEnabled) return false;
   return !candidate.hasPassword && !candidate.emailVerified && !candidate.hasUsername;
 }
 
@@ -145,7 +147,6 @@ export interface IOidcSignInServiceDeps {
     | "updateVerifiedEmail"
     | "findMetadataById"
     | "updateMetadata"
-    | "findTeamByIdAndMemberUserId"
     | "acceptInviteWithAccount"
     | "createAccount"
     | "createUserWithAccount"
@@ -270,6 +271,7 @@ export class OidcSignInService {
       email: address.email,
       name,
       username: buildUsername(name),
+      invitedTo: candidate.invitedTo,
     });
     if (!accepted) {
       // The row changed or this sub was written since the lookup. It is the same login twice only
@@ -277,10 +279,6 @@ export class OidcSignInService {
       const winner = await this.deps.signInRepository.findUserByAccount(accountKey);
       if (winner?.id !== candidate.id) return this.reject("oidc-account-exists", provider);
     }
-    if (accepted && candidate.invitedTo !== null) {
-      await this.joinInvitedTeam(candidate.id, candidate.invitedTo, provider);
-    }
-
     log.info("OIDC login accepted an invite", { provider, userId: candidate.id });
     return {
       allowed: true,
@@ -292,23 +290,6 @@ export class OidcSignInService {
       },
       isNewUser: false,
     };
-  }
-
-  private async joinInvitedTeam(userId: number, teamId: number, provider: string): Promise<void> {
-    try {
-      // invitedTo stays on the user after an invite is withdrawn. Only a team that still has a
-      // membership row for the user is joined, so the login never creates a membership.
-      const team = await this.deps.signInRepository.findTeamByIdAndMemberUserId(teamId, userId);
-      if (!team) return;
-      await createOrUpdateMemberships({ user: { id: userId }, team });
-    } catch (error) {
-      // The user is accepted and can accept the pending membership on the Teams page.
-      log.warn("OIDC invite: the team membership was not accepted", {
-        provider,
-        userId,
-        error: error instanceof Error ? error.name : "unknown",
-      });
-    }
   }
 
   /**

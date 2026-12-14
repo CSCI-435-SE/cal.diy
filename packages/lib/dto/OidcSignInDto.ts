@@ -12,6 +12,9 @@ export interface OidcLinkCandidateDto extends OidcLinkedUserDto {
   emailVerified: boolean;
   /** True when the user has an Account row of any OIDC provider. */
   hasOidcAccount: boolean;
+  /** True when the user has an Account row of any provider. */
+  hasAccount: boolean;
+  identityProvider: "CAL" | "GOOGLE" | "SAML" | "AZUREAD" | "OIDC";
   hasPassword: boolean;
   hasUsername: boolean;
   /** The team of the invite that created the user, when an invite did. */
@@ -37,19 +40,8 @@ export interface OidcNewUserDto extends OidcAccountKeyDto {
 
 export interface OidcInviteAcceptDto extends OidcNewUserDto {
   userId: number;
-}
-
-interface OidcOrganizationSettingsDto {
-  orgAutoAcceptEmail: string;
-}
-
-/** A team as the membership helper of the sign-up flow reads it. */
-export interface OidcInvitedTeamDto {
-  id: number;
-  parentId: number | null;
-  isOrganization: boolean;
-  organizationSettings: OidcOrganizationSettingsDto | null;
-  parent: { id: number; organizationSettings: OidcOrganizationSettingsDto | null } | null;
+  /** The team whose pending membership is accepted with the invite. */
+  invitedTo: number | null;
 }
 
 type JsonValueDto = string | number | boolean | null | JsonValueDto[] | { [key: string]: JsonValueDto };
