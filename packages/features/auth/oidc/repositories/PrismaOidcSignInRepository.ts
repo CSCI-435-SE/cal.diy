@@ -1,6 +1,7 @@
 import type {
   OidcAccountKeyDto,
   OidcAccountLinkDto,
+  OidcEmailChangeNoticeDto,
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
   OidcNewUserDto,
@@ -74,6 +75,59 @@ export class PrismaOidcSignInRepository {
       select: { userId: true },
     });
     return secondaryEmail?.userId ?? null;
+  }
+
+  // The unique keys on the two email columns compare case, so a row saved with capital letters is
+  // found only here. Prisma can read "_" and "%" in the value as wildcards. That can only find a
+  // row too many, and a caller treats a found row as "the email is taken".
+  async findUserIdByEmailIgnoreCaseIncludeSecondaryEmails(email: string): Promise<number | null> {
+    const user = await this.prismaClient.user.findFirst({
+      where: {
+        OR: [
+          { email: { equals: email, mode: "insensitive" } },
+          { secondaryEmails: { some: { email: { equals: email, mode: "insensitive" } } } },
+        ],
+      },
+      select: { id: true },
+    });
+    return user?.id ?? null;
+  }
+
+  /**
+   * Returns false when another user already has the email as primary email.
+   */
+  async updateEmail(userId: number, email: string): Promise<boolean> {
+    try {
+      await this.prismaClient.user.update({
+        where: { id: userId },
+        // The provider verified the new address in this login.
+        data: { email, emailVerified: new Date() },
+        select: { id: true },
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  async saveEmailChangeNotice(userId: number, notice: OidcEmailChangeNoticeDto): Promise<void> {
+    const user = await this.prismaClient.user.findUnique({
+      where: { id: userId },
+      select: { metadata: true },
+    });
+    if (!user) return;
+    const metadata =
+      user.metadata !== null && typeof user.metadata === "object" && !Array.isArray(user.metadata)
+        ? user.metadata
+        : {};
+    await this.prismaClient.user.update({
+      where: { id: userId },
+      data: { metadata: { ...metadata, oidcEmailChangeNotice: { ...notice } } },
+      select: { id: true },
+    });
   }
 
   /**

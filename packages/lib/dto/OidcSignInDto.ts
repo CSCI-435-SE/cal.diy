@@ -30,3 +30,12 @@ export interface OidcNewUserDto extends OidcAccountKeyDto {
   name: string;
   username: string;
 }
+
+/** Stored on the user when the provider sent a new email that Cal.diy cannot use (#131 criterion 31). */
+export interface OidcEmailChangeNoticeDto {
+  /** The display name of the provider. */
+  providerName: string;
+  newEmail: string;
+  /** ISO 8601. */
+  date: string;
+}

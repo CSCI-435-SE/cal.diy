@@ -8,6 +8,9 @@ const signInRepository = {
   findUserIdByEmailIncludeSecondaryEmails: vi.fn(),
   findUserByEmail: vi.fn(),
   findUserIdBySecondaryEmail: vi.fn(),
+  findUserIdByEmailIgnoreCaseIncludeSecondaryEmails: vi.fn(),
+  updateEmail: vi.fn(),
+  saveEmailChangeNotice: vi.fn(),
   createAccount: vi.fn(),
   createUserWithAccount: vi.fn(),
 };
@@ -57,6 +60,8 @@ function expectNoUserLookupAndNoWrite() {
 }
 
 function expectNoWrite() {
+  expect(signInRepository.updateEmail).not.toHaveBeenCalled();
+  expect(signInRepository.saveEmailChangeNotice).not.toHaveBeenCalled();
   expect(signInRepository.createAccount).not.toHaveBeenCalled();
   expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
 }
@@ -77,6 +82,9 @@ beforeEach(() => {
   signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(null);
   signInRepository.findUserByEmail.mockResolvedValue(null);
   signInRepository.findUserIdBySecondaryEmail.mockResolvedValue(null);
+  signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(null);
+  signInRepository.updateEmail.mockResolvedValue(true);
+  signInRepository.saveEmailChangeNotice.mockResolvedValue(undefined);
   signInRepository.createAccount.mockResolvedValue(true);
   signInRepository.createUserWithAccount.mockResolvedValue(createdUser);
   featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(false);
@@ -165,10 +173,12 @@ describe("OidcSignInService", () => {
     it("does not look a returning user up by email and does not write", async () => {
       signInRepository.findUserByAccount.mockResolvedValue(linkedUser);
 
-      await signIn({ ...verifiedClaims, email: "changed@other.org" });
+      await signIn();
 
       expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
-      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+      expect(signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails).not.toHaveBeenCalled();
+      expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+      expectNoWrite();
     });
 
     it("signs a returning user in when new accounts are off and sign-up is disabled site-wide", async () => {
@@ -188,6 +198,177 @@ describe("OidcSignInService", () => {
         provider: "oidc-prov_2",
         providerAccountId: "sub-123",
       });
+    });
+  });
+
+  describe("email change at the provider (#176, #131 criterion 31)", () => {
+    const newEmailClaims = { ...verifiedClaims, email: "ada.king@uni.edu" };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+      signInRepository.findUserByAccount.mockResolvedValue(linkedUser);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function expectNoticeAndOldEmail(newEmail: string) {
+      expect(signInRepository.updateEmail).not.toHaveBeenCalled();
+      expect(signInRepository.saveEmailChangeNotice).toHaveBeenCalledTimes(1);
+      expect(signInRepository.saveEmailChangeNotice).toHaveBeenCalledWith(7, {
+        providerName: "University SSO",
+        newEmail,
+        date: "2026-12-13T10:00:00.000Z",
+      });
+    }
+
+    it("updates the email of the user that owns the Account row, and signs that user in", async () => {
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: true,
+        user: { ...linkedUser, email: "ada.king@uni.edu" },
+        isNewUser: false,
+      });
+      expect(signInRepository.updateEmail).toHaveBeenCalledTimes(1);
+      expect(signInRepository.updateEmail).toHaveBeenCalledWith(7, "ada.king@uni.edu");
+      expect(signInRepository.saveEmailChangeNotice).not.toHaveBeenCalled();
+    });
+
+    it("finds the user by the Account row only, and never by the new or the old email", async () => {
+      await signIn(newEmailClaims);
+
+      expect(signInRepository.findUserByAccount).toHaveBeenCalledWith({
+        provider: "oidc-prov_1",
+        providerAccountId: "sub-123",
+      });
+      expect(signInRepository.findUserIdByEmailIncludeSecondaryEmails).not.toHaveBeenCalled();
+      expect(signInRepository.findUserByEmail).not.toHaveBeenCalled();
+      expect(signInRepository.createAccount).not.toHaveBeenCalled();
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+    });
+
+    it("stores the new email trimmed and lower-cased", async () => {
+      await signIn({ ...verifiedClaims, email: "  Ada.King@UNI.edu " });
+
+      expect(signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails).toHaveBeenCalledWith(
+        "ada.king@uni.edu"
+      );
+      expect(signInRepository.updateEmail).toHaveBeenCalledWith(7, "ada.king@uni.edu");
+    });
+
+    it("does not treat a difference in case only as a change", async () => {
+      signInRepository.findUserByAccount.mockResolvedValue({ ...linkedUser, email: "Ada@Uni.edu" });
+
+      await expect(signIn()).resolves.toEqual({
+        allowed: true,
+        user: { ...linkedUser, email: "Ada@Uni.edu" },
+        isNewUser: false,
+      });
+      expect(signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("keeps the old email and stores a notice when another user has the new email", async () => {
+      signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(99);
+
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+      expectNoticeAndOldEmail("ada.king@uni.edu");
+    });
+
+    it("keeps the old email and stores a notice when the new email is a secondary email of the user", async () => {
+      signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(7);
+
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+      expectNoticeAndOldEmail("ada.king@uni.edu");
+    });
+
+    it("keeps the old email and stores a notice when the new domain is not on the allowed list", async () => {
+      providerRepository.findEnabled.mockResolvedValue([{ ...uniProvider, allowedDomains: ["uni.edu"] }]);
+
+      await expect(signIn({ ...verifiedClaims, email: "ada@other.org" })).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+      expectNoticeAndOldEmail("ada@other.org");
+      expect(signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails).not.toHaveBeenCalled();
+    });
+
+    it("updates the email when the new domain is on the allowed list", async () => {
+      providerRepository.findEnabled.mockResolvedValue([{ ...uniProvider, allowedDomains: ["uni.edu"] }]);
+
+      await signIn(newEmailClaims);
+
+      expect(signInRepository.updateEmail).toHaveBeenCalledWith(7, "ada.king@uni.edu");
+    });
+
+    it("keeps the old email and stores a notice when the write loses a race for the new email", async () => {
+      signInRepository.updateEmail.mockResolvedValue(false);
+
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+      expect(signInRepository.saveEmailChangeNotice).toHaveBeenCalledWith(7, {
+        providerName: "University SSO",
+        newEmail: "ada.king@uni.edu",
+        date: "2026-12-13T10:00:00.000Z",
+      });
+    });
+
+    it("updates the email when new accounts are off and sign-up is disabled site-wide", async () => {
+      providerRepository.findEnabled.mockResolvedValue([{ ...uniProvider, allowSignup: false }]);
+      featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(true);
+
+      await signIn(newEmailClaims);
+
+      expect(signInRepository.updateEmail).toHaveBeenCalledWith(7, "ada.king@uni.edu");
+    });
+
+    it("rejects a new email that the provider did not verify, and changes nothing", async () => {
+      await expect(signIn({ ...newEmailClaims, email_verified: false })).resolves.toEqual({
+        allowed: false,
+        error: "unverified-email",
+      });
+      expectNoWrite();
+    });
+
+    it("rejects a locked user before the email change, and changes nothing", async () => {
+      signInRepository.findUserByAccount.mockResolvedValue({ ...linkedUser, locked: true });
+
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: false,
+        error: "user-account-locked",
+      });
+      expect(signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("signs the user in with the old email when the notice cannot be saved", async () => {
+      signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(99);
+      signInRepository.saveEmailChangeNotice.mockRejectedValue(new Error("database is down"));
+
+      await expect(signIn(newEmailClaims)).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+    });
+
+    it("passes a database error from the email update on, and does not allow the login", async () => {
+      signInRepository.updateEmail.mockRejectedValue(new Error("database is down"));
+
+      await expect(signIn(newEmailClaims)).rejects.toThrow("database is down");
     });
   });
 

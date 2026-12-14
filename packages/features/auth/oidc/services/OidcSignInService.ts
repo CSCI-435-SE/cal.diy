@@ -109,6 +109,9 @@ export interface IOidcSignInServiceDeps {
     | "findUserIdByEmailIncludeSecondaryEmails"
     | "findUserByEmail"
     | "findUserIdBySecondaryEmail"
+    | "findUserIdByEmailIgnoreCaseIncludeSecondaryEmails"
+    | "updateEmail"
+    | "saveEmailChangeNotice"
     | "createAccount"
     | "createUserWithAccount"
   >;
@@ -137,7 +140,10 @@ export class OidcSignInService {
     const linkedUser = await this.deps.signInRepository.findUserByAccount({ provider, providerAccountId });
     // The same code that the password login throws for a locked user (ErrorCode.UserAccountLocked).
     if (linkedUser?.locked) return this.reject("user-account-locked", provider);
-    if (linkedUser) return { allowed: true, user: linkedUser, isNewUser: false };
+    if (linkedUser) {
+      const user = await this.followEmailChange(oidcProvider, linkedUser, address);
+      return { allowed: true, user, isNewUser: false };
+    }
 
     const existingUserId = await this.deps.signInRepository.findUserIdByEmailIncludeSecondaryEmails(
       address.email
@@ -204,6 +210,56 @@ export class OidcSignInService {
       },
       isNewUser: false,
     };
+  }
+
+  /**
+   * The email of a returning user follows the provider (#131 criterion 31). The user is already
+   * known by the Account row, so the email decides nothing about who the login is. An email that
+   * Cal.diy cannot use never stops the login: the user keeps the old email and gets a notice.
+   */
+  private async followEmailChange(
+    oidcProvider: OidcSignInProvider,
+    linkedUser: OidcLinkedUserDto,
+    address: OidcEmailAddress
+  ): Promise<OidcLinkedUserDto> {
+    if (linkedUser.email.toLowerCase() === address.email) return linkedUser;
+
+    const provider = getOidcNextAuthProviderId(oidcProvider.id);
+    if (await this.useNewEmail(oidcProvider, linkedUser.id, address)) {
+      log.info("OIDC login changed the email of the user", { provider, userId: linkedUser.id });
+      return { ...linkedUser, email: address.email };
+    }
+
+    try {
+      await this.deps.signInRepository.saveEmailChangeNotice(linkedUser.id, {
+        providerName: oidcProvider.displayName,
+        newEmail: address.email,
+        date: new Date().toISOString(),
+      });
+    } catch (error) {
+      // The notice is not worth a failed login.
+      log.warn("OIDC email change notice was not saved", {
+        provider,
+        userId: linkedUser.id,
+        error: error instanceof Error ? error.name : "unknown",
+      });
+    }
+    return linkedUser;
+  }
+
+  private async useNewEmail(
+    oidcProvider: OidcSignInProvider,
+    userId: number,
+    address: OidcEmailAddress
+  ): Promise<boolean> {
+    if (!isDomainAllowed(oidcProvider, address.domain)) return false;
+    // A secondary email of the user counts as taken too: a swap is a choice for the user to make in
+    // Settings (#176, question 8).
+    const holderId = await this.deps.signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails(
+      address.email
+    );
+    if (holderId !== null) return false;
+    return this.deps.signInRepository.updateEmail(userId, address.email);
   }
 
   private async isSignupDisabledSiteWide(): Promise<boolean> {
