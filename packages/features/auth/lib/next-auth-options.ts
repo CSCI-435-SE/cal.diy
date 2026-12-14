@@ -460,16 +460,16 @@ export const getOptions = ({
           locale: session?.locale ?? token.locale ?? "en",
           name: session?.name ?? token.name,
           username: session?.username ?? token.username,
-          email: session?.email ?? token.email,
           // Read from the database, never from the update payload, which the client controls
+          email: currentUser?.email ?? token.email,
           requiresTwoFactorSetup: currentUser
             ? await requiresTwoFactorSetup(currentUser)
             : token.requiresTwoFactorSetup,
         } as JWT;
       }
-      const autoMergeIdentities = async () => {
+      const autoMergeIdentities = async (where: { id: number } | { email: string }) => {
         const existingUser = await prisma.user.findFirst({
-          where: { email: token.email! },
+          where,
           select: {
             id: true,
             username: true,
@@ -538,6 +538,7 @@ export const getOptions = ({
         return {
           ...existingUserWithoutTeamsField,
           ...token,
+          email: existingUser.email,
           requiresTwoFactorSetup: await requiresTwoFactorSetup({ twoFactorEnabled, identityProvider }),
           profileId: profile.id,
           upId,
@@ -561,7 +562,10 @@ export const getOptions = ({
         } as JWT;
       };
       if (!user) {
-        return await autoMergeIdentities();
+        // By id, not email: tokens issued before #184 can carry an email the client set through a session update
+        const userId = Number(token.sub);
+        if (!userId) return token;
+        return await autoMergeIdentities({ id: userId });
       }
       if (!account) {
         return token;
@@ -612,7 +616,7 @@ export const getOptions = ({
           log.warn("callbacks:jwt:accountType:oauth - unknown provider, falling back to auto-merge", {
             provider: account.provider,
           });
-          return await autoMergeIdentities();
+          return await autoMergeIdentities({ email: token.email! });
         }
 
         const existingUser = await prisma.user.findFirst({
@@ -629,7 +633,7 @@ export const getOptions = ({
         });
 
         if (!existingUser) {
-          return await autoMergeIdentities();
+          return await autoMergeIdentities({ email: token.email! });
         }
 
         const grantedScopes = account.scope?.split(" ") ?? [];
@@ -787,7 +791,7 @@ export const getOptions = ({
       }
 
       if (account.type === "email") {
-        return await autoMergeIdentities();
+        return await autoMergeIdentities({ email: token.email! });
       }
 
       log.warn(
