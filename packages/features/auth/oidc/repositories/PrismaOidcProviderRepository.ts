@@ -1,6 +1,7 @@
 import type {
   OidcProviderCreateDto,
   OidcProviderDto,
+  OidcProviderGuardedDeleteResultDto,
   OidcProviderPublicDto,
   OidcProviderUpdateDto,
   OidcProviderWithEncryptedSecretDto,
@@ -22,6 +23,7 @@ const publicSelect = {
 const adminSelect = {
   ...publicSelect,
   enabled: true,
+  position: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.OidcProviderSelect;
@@ -33,6 +35,16 @@ const displayOrder: Prisma.OidcProviderOrderByWithRelationInput[] = [
 
 function isPrismaError(error: unknown, code: string): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === code;
+}
+
+async function countDistinctLinkedUsers(client: Prisma.TransactionClient, id: string): Promise<number> {
+  // One user can hold two accounts at the same provider, so rows are not users.
+  const users = await client.account.findMany({
+    where: { provider: getOidcAccountProviderId(id) },
+    distinct: ["userId"],
+    select: { userId: true },
+  });
+  return users.length;
 }
 
 /** The value of `Account.provider` for a user linked to this provider (ADR-002). */
@@ -58,6 +70,10 @@ export class PrismaOidcProviderRepository {
     });
   }
 
+  async findById(id: string): Promise<OidcProviderDto | null> {
+    return this.prismaClient.oidcProvider.findUnique({ where: { id }, select: adminSelect });
+  }
+
   async findByIdWithEncryptedSecret(id: string): Promise<OidcProviderWithEncryptedSecretDto | null> {
     return this.prismaClient.oidcProvider.findUnique({
       where: { id },
@@ -81,11 +97,11 @@ export class PrismaOidcProviderRepository {
     }
   }
 
-  async setEnabled(id: string, enabled: boolean): Promise<OidcProviderDto> {
+  async setEnabled(id: string, enabled: boolean, updatedById: number): Promise<OidcProviderDto> {
     try {
       return await this.prismaClient.oidcProvider.update({
         where: { id },
-        data: { enabled },
+        data: { enabled, updatedById },
         select: adminSelect,
       });
     } catch (error) {
@@ -94,13 +110,37 @@ export class PrismaOidcProviderRepository {
   }
 
   async countLinkedAccounts(id: string): Promise<number> {
-    // One user can hold two accounts at the same provider, so rows are not users.
-    const users = await this.prismaClient.account.findMany({
-      where: { provider: getOidcAccountProviderId(id) },
-      distinct: ["userId"],
-      select: { userId: true },
+    return countDistinctLinkedUsers(this.prismaClient, id);
+  }
+
+  /**
+   * Deletes the provider only when it is disabled and no user is linked to it, and reports which
+   * condition stopped it otherwise. Account.provider is a plain string with no foreign key, so the
+   * database cannot refuse the delete itself. A disabled provider takes no new sign-ins, so requiring
+   * it leaves only a sign-in that was already in flight when the provider was disabled able to link
+   * after the count (a known limitation in #152).
+   */
+  async deleteIfDisabledAndUnlinked(id: string): Promise<OidcProviderGuardedDeleteResultDto> {
+    return this.prismaClient.$transaction(async (tx) => {
+      const provider = await tx.oidcProvider.findUnique({ where: { id }, select: { enabled: true } });
+      if (!provider) {
+        throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
+      }
+      if (provider.enabled) return { deleted: false, reason: "enabled" };
+
+      const linkedUserCount = await countDistinctLinkedUsers(tx, id);
+      if (linkedUserCount > 0) return { deleted: false, reason: "linked_users", linkedUserCount };
+
+      // The enabled condition is checked again in the delete itself, because an admin can enable the
+      // provider between the read above and this statement.
+      const { count } = await tx.oidcProvider.deleteMany({ where: { id, enabled: false } });
+      if (count === 0) {
+        throw ErrorWithCode.Factory.BadRequest(
+          `OIDC provider ${id} was enabled or removed while it was being deleted; nothing was deleted`
+        );
+      }
+      return { deleted: true };
     });
-    return users.length;
   }
 
   async deleteWithAccounts(id: string): Promise<void> {
