@@ -1575,6 +1575,106 @@ describe("requiresTwoFactorSetup in the token and session callbacks", () => {
   });
 });
 
+describe("token refresh and session update pick the user by id (#184)", () => {
+  type Callbacks = NonNullable<ReturnType<typeof import("./next-auth-options").getOptions>["callbacks"]>;
+  type JwtParams = Parameters<NonNullable<Callbacks["jwt"]>>[0];
+  let callbacks: Callbacks;
+
+  const dbUser = {
+    id: 1,
+    email: "user@example.com",
+    username: "testuser",
+    name: "Test",
+    role: "USER",
+    locale: "en",
+    avatarUrl: null,
+    movedToProfileId: null,
+    twoFactorEnabled: false,
+    identityProvider: IdentityProvider.CAL,
+    teams: [],
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    const prismaModule = await import("@calcom/prisma");
+    Object.assign(prismaModule.default.user, { findFirst: mockPrismaUserFindFirst });
+    Object.assign(prismaModule.default, { membership: { findUnique: vi.fn().mockResolvedValue(null) } });
+    mockPrismaUserFindFirst.mockResolvedValue(dbUser);
+
+    const { ProfileRepository } = await import("@calcom/features/profile/repositories/ProfileRepository");
+    vi.mocked(ProfileRepository.findAllProfilesForUserIncludingMovedUser).mockResolvedValue([
+      { id: 1, upId: "usr_1" },
+    ] as Awaited<ReturnType<typeof ProfileRepository.findAllProfilesForUserIncludingMovedUser>>);
+    vi.mocked(ProfileRepository.findByUpIdWithAuth).mockResolvedValue({
+      id: 1,
+      username: "testuser",
+      organization: null,
+    } as Awaited<ReturnType<typeof ProfileRepository.findByUpIdWithAuth>>);
+
+    const { getOptions } = await import("./next-auth-options");
+    callbacks = getOptions({ getDubId: () => undefined, getTrackingData: () => ({}) }).callbacks as Callbacks;
+  });
+
+  const runJwt = (params: Partial<JwtParams>) => callbacks.jwt!(params as JwtParams);
+
+  it("reads the user on refresh by token.sub and replaces an email the client set", async () => {
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "victim@example.com", upId: "usr_1" },
+    });
+
+    expect(mockPrismaUserFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 1 } }));
+    expect(result.email).toBe("user@example.com");
+    expect(result.sub).toBe("1");
+  });
+
+  it("returns the token unchanged on refresh when it has no user id", async () => {
+    const token = { email: "user@example.com" };
+
+    const result = await runJwt({ token });
+
+    expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    expect(result).toBe(token);
+  });
+
+  it("takes the email from the database on update, not from the client payload", async () => {
+    mockUserRepoFindById.mockResolvedValue(dbUser);
+
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "user@example.com" },
+      trigger: "update",
+      session: { email: "victim@example.com" },
+    });
+
+    expect(mockUserRepoFindById).toHaveBeenCalledWith({ id: 1 });
+    expect(result.email).toBe("user@example.com");
+  });
+
+  it("keeps the token's email on update when the user row is not found", async () => {
+    mockUserRepoFindById.mockResolvedValue(null);
+
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "user@example.com" },
+      trigger: "update",
+      session: { email: "victim@example.com" },
+    });
+
+    expect(result.email).toBe("user@example.com");
+  });
+
+  it("still looks up by email for an email-link sign-in", async () => {
+    await runJwt({
+      token: { sub: "1", email: "user@example.com" },
+      user: { id: 1, email: "user@example.com" },
+      account: { type: "email", provider: "email", providerAccountId: "user@example.com" },
+    });
+
+    expect(mockPrismaUserFindFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { email: "user@example.com" } })
+    );
+  });
+});
+
 describe("OIDC providers (#164)", () => {
   type Options = ReturnType<typeof import("./next-auth-options").getOptions>;
   type SignInParams = Parameters<NonNullable<NonNullable<Options["callbacks"]>["signIn"]>>[0];
