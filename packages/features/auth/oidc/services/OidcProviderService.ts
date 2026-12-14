@@ -2,6 +2,7 @@ import {
   encryptOidcClientSecret,
   getOidcEncryptionKeyStatus,
 } from "@calcom/features/auth/oidc/lib/oidcClientSecret";
+import { OIDC_PROVIDER_ERROR_KEYS } from "@calcom/features/auth/oidc/lib/oidcProviderErrorKeys";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import {
   oidcIssuerSchema,
@@ -44,11 +45,9 @@ function toResponse(provider: OidcProviderDto): OidcProviderWithCallbackUrlDto {
   };
 }
 
-// ErrorCode has no conflict code, so this is a BadRequest (HTTP 400) with a message that says what to do.
-function concurrentChangeError(id: string): ErrorWithCode {
-  return ErrorWithCode.Factory.BadRequest(
-    `OIDC provider ${id} was changed by someone else while this change was being saved. Nothing was saved; reload the provider and try again.`
-  );
+// ErrorCode has no conflict code, so this is a BadRequest (HTTP 400); the key tells the page to reload.
+function concurrentChangeError(): ErrorWithCode {
+  return ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.changedConcurrently);
 }
 
 export const MAX_OIDC_PROVIDERS = 10;
@@ -89,9 +88,7 @@ export class OidcProviderService {
     // Two admins creating at the same moment can both pass this check (#152 known limitation).
     const existing = await this.callRepository("list", () => this.deps.providerRepository.list());
     if (existing.length >= MAX_OIDC_PROVIDERS) {
-      throw ErrorWithCode.Factory.BadRequest(
-        `An instance can have at most ${MAX_OIDC_PROVIDERS} OIDC providers. Delete one before adding another.`
-      );
+      throw ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.limitReached);
     }
 
     const clientSecretEncrypted = encryptOidcClientSecret(clientSecret);
@@ -139,7 +136,7 @@ export class OidcProviderService {
         changes
       )
     );
-    if (!provider) throw concurrentChangeError(id);
+    if (!provider) throw concurrentChangeError();
     return { saved: true, provider: toResponse(provider), discovery };
   }
 
@@ -160,7 +157,7 @@ export class OidcProviderService {
     const provider = await this.callRepository("enable", () =>
       this.deps.providerRepository.setEnabledIfIssuerUnchanged(id, existing.issuer, true, updatedById)
     );
-    if (!provider) throw concurrentChangeError(id);
+    if (!provider) throw concurrentChangeError();
     return { saved: true, provider: toResponse(provider), discovery };
   }
 
@@ -170,7 +167,7 @@ export class OidcProviderService {
     );
     if (result.deleted) return { deleted: true };
     if (result.reason === "enabled") {
-      throw ErrorWithCode.Factory.BadRequest("Disable the OIDC provider before deleting it");
+      throw ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.deleteEnabled);
     }
     // Interim safeguard until account recovery for OIDC users is tested (#152, sub-issue 9).
     return { deleted: false, linkedUserCount: result.linkedUserCount };
@@ -182,7 +179,7 @@ export class OidcProviderService {
 
   private async findOrThrow(id: string): Promise<OidcProviderDto> {
     const provider = await this.callRepository("find", () => this.deps.providerRepository.findById(id));
-    if (!provider) throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
+    if (!provider) throw ErrorWithCode.Factory.NotFound(OIDC_PROVIDER_ERROR_KEYS.notFound);
     return provider;
   }
 

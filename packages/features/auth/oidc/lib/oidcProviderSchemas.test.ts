@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { OIDC_PROVIDER_ERROR_KEYS as KEYS } from "./oidcProviderErrorKeys";
 import {
   OIDC_DEFAULT_SCOPES,
   oidcProviderCreateSchema,
@@ -50,11 +51,12 @@ describe("oidcProviderCreateSchema", () => {
     });
 
     it.each([
-      ["an empty name", ""],
-      ["a name of only spaces", "   "],
-      ["51 characters", "a".repeat(51)],
-    ])("rejects %s", (_, displayName) => {
-      expect(createErrors({ displayName }).displayName).toHaveLength(1);
+      ["a missing name", undefined, KEYS.displayNameRequired],
+      ["an empty name", "", KEYS.displayNameRequired],
+      ["a name of only spaces", "   ", KEYS.displayNameRequired],
+      ["51 characters", "a".repeat(51), KEYS.displayNameTooLong],
+    ])("rejects %s", (_, displayName, key) => {
+      expect(createErrors({ displayName }).displayName).toEqual([key]);
     });
   });
 
@@ -76,41 +78,39 @@ describe("oidcProviderCreateSchema", () => {
     });
 
     it.each([
-      ["http on a public host", "http://idp.example.com/realms/cal", "Issuer must use https"],
+      ["http on a public host", "http://idp.example.com/realms/cal", KEYS.issuerMustUseHttps],
       [
         "http on a host that only starts with localhost",
         "http://localhost.example.com",
-        "Issuer must use https",
+        KEYS.issuerMustUseHttps,
       ],
       [
         "http on a host that ends in localhost without a dot",
         "http://evillocalhost",
-        "Issuer must use https",
+        KEYS.issuerMustUseHttps,
       ],
       [
         "http on IPv6 loopback, which the spec does not list",
         "http://[::1]:8180/realms/x",
-        "Issuer must use https",
+        KEYS.issuerMustUseHttps,
       ],
-      ["a non-http protocol", "ftp://localhost/realms/x", "Issuer must use https"],
-      ["text that is not a URL", "idp.example.com", "Issuer must be a valid URL"],
-      ["an empty issuer", "", "Issuer must be a valid URL"],
-      [
-        "credentials in the URL",
-        "https://admin:pw@idp.example.com",
-        "must not contain a username or password",
-      ],
-      ["a username without a password", "https://admin@idp.example.com", "must not contain a username"],
-      ["a password without a username", "https://:pw@idp.example.com", "must not contain a username"],
-      ["a query string", "https://idp.example.com/realms/cal?x=1", "must not contain a query string"],
-      ["a fragment", "https://idp.example.com/realms/cal#x", "must not contain a query string"],
-    ])("rejects %s", (_, issuer, message) => {
-      expect(createErrors({ issuer }).issuer?.join(" ")).toContain(message);
+      ["a non-http protocol", "ftp://localhost/realms/x", KEYS.issuerMustUseHttps],
+      ["text that is not a URL", "idp.example.com", KEYS.issuerInvalidUrl],
+      ["a missing issuer", undefined, KEYS.issuerRequired],
+      ["an empty issuer", "", KEYS.issuerRequired],
+      ["an issuer of only spaces", "   ", KEYS.issuerRequired],
+      ["credentials in the URL", "https://admin:pw@idp.example.com", KEYS.issuerHasCredentials],
+      ["a username without a password", "https://admin@idp.example.com", KEYS.issuerHasCredentials],
+      ["a password without a username", "https://:pw@idp.example.com", KEYS.issuerHasCredentials],
+      ["a query string", "https://idp.example.com/realms/cal?x=1", KEYS.issuerHasQueryOrFragment],
+      ["a fragment", "https://idp.example.com/realms/cal#x", KEYS.issuerHasQueryOrFragment],
+    ])("rejects %s", (_, issuer, key) => {
+      expect(createErrors({ issuer }).issuer).toEqual([key]);
     });
   });
 
-  it.each(["", "   "])("rejects the client ID %j", (clientId) => {
-    expect(createErrors({ clientId }).clientId).toEqual(["Client ID is required"]);
+  it.each([undefined, "", "   "])("rejects the client ID %j", (clientId) => {
+    expect(createErrors({ clientId }).clientId).toEqual([KEYS.clientIdRequired]);
   });
 
   describe("clientSecret", () => {
@@ -119,7 +119,7 @@ describe("oidcProviderCreateSchema", () => {
       ["empty", ""],
       ["only spaces", "   "],
     ])("rejects a secret that is %s", (_, clientSecret) => {
-      expect(createErrors({ clientSecret }).clientSecret).toHaveLength(1);
+      expect(createErrors({ clientSecret }).clientSecret).toEqual([KEYS.clientSecretRequired]);
     });
 
     it("stores the secret exactly as entered", () => {
@@ -154,7 +154,7 @@ describe("oidcProviderCreateSchema", () => {
       ["openid only as part of another scope", "openid_extra email"],
       ["no scopes", "  "],
     ])("rejects %s", (_, scopes) => {
-      expect(createErrors({ scopes }).scopes).toEqual(["Scopes must include openid"]);
+      expect(createErrors({ scopes }).scopes).toEqual([KEYS.scopesMissingOpenid]);
     });
   });
 
@@ -168,22 +168,22 @@ describe("oidcProviderCreateSchema", () => {
     });
 
     it.each([
-      ["an email address", "user@example.com", "not an email"],
-      ["a URL scheme", "https://example.com", "without http:// or https://"],
-      ["a space inside the domain", "exa mple.com", "cannot contain spaces"],
-      ["an empty entry", "", "Enter a valid domain"],
-      ["a label that starts with a hyphen", "-bad.example.com", "Enter a valid domain"],
-      ["a wildcard", "*.example.com", "Enter a valid domain"],
-    ])("rejects %s", (_, domain, message) => {
+      ["an email address", "user@example.com", KEYS.allowedDomainIsEmail],
+      ["a URL scheme", "https://example.com", KEYS.allowedDomainHasScheme],
+      ["a space inside the domain", "exa mple.com", KEYS.allowedDomainHasSpaces],
+      ["an empty entry", "", KEYS.allowedDomainInvalid],
+      ["a label that starts with a hyphen", "-bad.example.com", KEYS.allowedDomainInvalid],
+      ["a wildcard", "*.example.com", KEYS.allowedDomainInvalid],
+    ])("rejects %s", (_, domain, key) => {
       const result = oidcProviderCreateSchema.safeParse({ ...validCreateInput, allowedDomains: [domain] });
 
       expect(result.success).toBe(false);
       expect(result.error?.issues).toEqual([
-        expect.objectContaining({ path: ["allowedDomains", 0], message: expect.stringContaining(message) }),
+        expect.objectContaining({ path: ["allowedDomains", 0], message: key }),
       ]);
     });
 
-    it("rejects a domain listed twice, after lowercasing, at the second entry", () => {
+    it("rejects a domain listed twice, after lowercasing, at the second entry, without echoing the domain", () => {
       const result = oidcProviderCreateSchema.safeParse({
         ...validCreateInput,
         allowedDomains: ["example.com", "staff.example.org", "EXAMPLE.com"],
@@ -192,17 +192,17 @@ describe("oidcProviderCreateSchema", () => {
       expect(result.error?.issues).toEqual([
         expect.objectContaining({
           path: ["allowedDomains", 2],
-          message: "example.com is listed more than once",
+          message: KEYS.allowedDomainDuplicate,
         }),
       ]);
     });
   });
 
   it.each([
-    ["a negative position", -1],
-    ["a fractional position", 1.5],
-  ])("rejects %s", (_, position) => {
-    expect(createErrors({ position }).position).toHaveLength(1);
+    ["a negative position", -1, KEYS.positionNegative],
+    ["a fractional position", 1.5, KEYS.positionNotInteger],
+  ])("rejects %s", (_, position, key) => {
+    expect(createErrors({ position }).position).toEqual([key]);
   });
 
   it.each([

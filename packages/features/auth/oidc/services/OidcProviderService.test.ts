@@ -16,6 +16,7 @@ vi.mock("@calcom/lib/logger", () => ({
   default: { getSubLogger: () => mockLog },
 }));
 
+import { OIDC_PROVIDER_ERROR_KEYS as KEYS } from "../lib/oidcProviderErrorKeys";
 import { MAX_OIDC_PROVIDERS, OidcProviderService } from "./OidcProviderService";
 
 const KEY = "0123456789abcdef0123456789abcdef";
@@ -73,11 +74,22 @@ const validCreateInput = {
   clientSecret: SECRET,
 };
 
+// The real ciphertext differs on every run (random IV), so it is read back from what the service wrote.
+function ciphertextsWritten(): string[] {
+  const writes = [
+    ...providerRepository.create.mock.calls.map(([data]) => data),
+    ...providerRepository.update.mock.calls.map(([, data]) => data),
+    ...providerRepository.updateIfUnchanged.mock.calls.map(([, , data]) => data),
+  ];
+  return writes.flatMap((data) => (data?.clientSecretEncrypted ? [data.clientSecretEncrypted] : []));
+}
+
 // Checks the values only: a field error may name the clientSecret field, which is not a leak.
 function expectNoSecretIn(value: unknown) {
   const text = JSON.stringify(value, (_, v) => (v instanceof Error ? { ...v, message: v.message } : v));
-  expect(text).not.toContain(SECRET);
-  expect(text).not.toContain(CIPHERTEXT);
+  for (const secret of [SECRET, CIPHERTEXT, ...ciphertextsWritten()]) {
+    expect(text).not.toContain(secret);
+  }
 }
 
 async function captureError(run: () => Promise<unknown>): Promise<unknown> {
@@ -115,7 +127,14 @@ beforeEach(() => {
   discoveryService.testDiscovery.mockResolvedValue({ status: "ok" });
 });
 
+// #152 requires that neither form of the secret reaches the logger, on any path, so every test checks it.
 afterEach(() => {
+  expectNoSecretIn([
+    mockLog.error.mock.calls,
+    mockLog.warn.mock.calls,
+    mockLog.info.mock.calls,
+    mockLog.debug.mock.calls,
+  ]);
   vi.unstubAllEnvs();
 });
 
@@ -227,7 +246,7 @@ describe("OidcProviderService", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain(`at most ${MAX_OIDC_PROVIDERS}`);
+      expect((error as ErrorWithCode).message).toBe(KEYS.limitReached);
       expectNoWrite();
     });
 
@@ -243,9 +262,7 @@ describe("OidcProviderService", () => {
     });
 
     it("passes the repository's duplicate issuer and client ID error through unchanged", async () => {
-      const duplicate = ErrorWithCode.Factory.BadRequest(
-        `An OIDC provider with the issuer ${ISSUER} and this client ID already exists`
-      );
+      const duplicate = ErrorWithCode.Factory.BadRequest(KEYS.duplicateIssuerAndClientId);
       providerRepository.create.mockRejectedValue(duplicate);
 
       await expect(service.create(validCreateInput, ADMIN_ID)).rejects.toBe(duplicate);
@@ -330,6 +347,8 @@ describe("OidcProviderService", () => {
       const error = await captureError(() => service.update("missing", { displayName: "x" }, ADMIN_ID));
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
       expectNoWrite();
     });
 
@@ -440,10 +459,61 @@ describe("OidcProviderService", () => {
 
         expect(error).toBeInstanceOf(ErrorWithCode);
         expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-        expect((error as Error).message).toContain("Nothing was saved");
+        expect((error as Error).message).toBe(KEYS.changedConcurrently);
         expect(providerRepository.update).not.toHaveBeenCalled();
         expectNoSecretIn(error);
       });
+    });
+  });
+
+  describe("update: duplicate issuer and client ID", () => {
+    it.each([
+      ["a client ID change, through the plain update", { clientId: "taken" }, "update"],
+      ["an issuer change, through the guarded update", { issuer: NEW_ISSUER }, "updateIfUnchanged"],
+    ] as const)("passes the repository's duplicate error through unchanged for %s", async (_, input, method) => {
+      const duplicate = ErrorWithCode.Factory.BadRequest(KEYS.duplicateIssuerAndClientId);
+      providerRepository[method].mockRejectedValue(duplicate);
+
+      const error = await captureError(() =>
+        service.update("prov_1", { ...input, clientSecret: SECRET }, ADMIN_ID)
+      );
+
+      expect(error).toBe(duplicate);
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+      expect(mockLog.error).not.toHaveBeenCalled();
+      expectNoSecretIn(error);
+    });
+  });
+
+  describe("update: unexpected repository errors", () => {
+    it.each([
+      ["the plain update", { displayName: "x" }, "update"],
+      ["the guarded issuer update", { issuer: NEW_ISSUER }, "updateIfUnchanged"],
+    ] as const)("replaces an error from %s that prints the new ciphertext, and logs only its name", async (_, input, method) => {
+      // Mirrors Prisma, which prints the values of the failed write in its message.
+      providerRepository[method].mockImplementation(async (...args: unknown[]) => {
+        const data = args[args.length - 1] as { clientSecretEncrypted?: string };
+        throw new Prisma.PrismaClientKnownRequestError(
+          `Write failed. data: { clientSecretEncrypted: "${data.clientSecretEncrypted}" }`,
+          { code: "P2000", clientVersion: "test" }
+        );
+      });
+
+      const error = await captureError(() =>
+        service.update("prov_1", { ...input, clientSecret: SECRET }, ADMIN_ID)
+      );
+
+      expect(ciphertextsWritten()).toHaveLength(1);
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.InternalServerError);
+      expect((error as Error).message).toBe("Could not update the OIDC provider");
+      expect((error as Error).cause).toBeUndefined();
+      expect(mockLog.error).toHaveBeenCalledTimes(1);
+      expect(mockLog.error).toHaveBeenCalledWith("OIDC provider repository call failed", {
+        operation: "update",
+        errorName: "PrismaClientKnownRequestError",
+      });
+      expectNoSecretIn(error);
+      expectNoSecretIn(mockLog.error.mock.calls);
     });
   });
 
@@ -470,7 +540,7 @@ describe("OidcProviderService", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as Error).message).toContain("Nothing was saved");
+      expect((error as Error).message).toBe(KEYS.changedConcurrently);
       expect(providerRepository.setEnabled).not.toHaveBeenCalled();
     });
 
@@ -485,12 +555,53 @@ describe("OidcProviderService", () => {
       expectNoWrite();
     });
 
+    describe("enabling a provider that is already enabled", () => {
+      beforeEach(() => {
+        providerRepository.findById.mockResolvedValue(providerRow({ enabled: true }));
+      });
+
+      it("reruns discovery and saves when it passes", async () => {
+        const result = await service.setEnabled("prov_1", true, ADMIN_ID);
+
+        expect(discoveryService.testDiscovery).toHaveBeenCalledWith(ISSUER);
+        expect(providerRepository.setEnabledIfIssuerUnchanged).toHaveBeenCalledWith(
+          "prov_1",
+          ISSUER,
+          true,
+          ADMIN_ID
+        );
+        expect(result).toMatchObject({
+          saved: true,
+          provider: { enabled: true },
+          discovery: { status: "ok" },
+        });
+      });
+
+      it.each(
+        FAILED_DISCOVERY_STATUSES
+      )("leaves the provider enabled and unchanged, and returns %s, when discovery fails", async (status) => {
+        discoveryService.testDiscovery.mockResolvedValue({ status });
+
+        const result = await service.setEnabled("prov_1", true, ADMIN_ID);
+
+        expect(discoveryService.testDiscovery).toHaveBeenCalledWith(ISSUER);
+        expect(result).toMatchObject({
+          saved: false,
+          provider: { enabled: true, issuer: ISSUER },
+          discovery: { status },
+        });
+        expectNoWrite();
+      });
+    });
+
     it("returns NOT_FOUND for an unknown provider without running discovery", async () => {
       providerRepository.findById.mockResolvedValue(null);
 
       const error = await captureError(() => service.setEnabled("missing", true, ADMIN_ID));
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
       expect(discoveryService.testDiscovery).not.toHaveBeenCalled();
       expectNoWrite();
     });
@@ -507,7 +618,7 @@ describe("OidcProviderService", () => {
     });
 
     it("passes the repository's NOT_FOUND through when disabling an unknown provider", async () => {
-      const notFound = ErrorWithCode.Factory.NotFound("OIDC provider missing not found");
+      const notFound = ErrorWithCode.Factory.NotFound(KEYS.notFound);
       providerRepository.setEnabled.mockRejectedValue(notFound);
 
       await expect(service.setEnabled("missing", false, ADMIN_ID)).rejects.toBe(notFound);
@@ -546,11 +657,11 @@ describe("OidcProviderService", () => {
       const error = await captureError(() => service.delete("prov_1"));
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as Error).message).toBe("Disable the OIDC provider before deleting it");
+      expect((error as Error).message).toBe(KEYS.deleteEnabled);
     });
 
     it("passes the repository's NOT_FOUND through", async () => {
-      const notFound = ErrorWithCode.Factory.NotFound("OIDC provider missing not found");
+      const notFound = ErrorWithCode.Factory.NotFound(KEYS.notFound);
       providerRepository.deleteIfDisabledAndUnlinked.mockRejectedValue(notFound);
 
       await expect(service.delete("missing")).rejects.toBe(notFound);

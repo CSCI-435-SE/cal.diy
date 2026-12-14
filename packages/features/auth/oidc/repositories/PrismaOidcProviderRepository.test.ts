@@ -1,3 +1,4 @@
+import { OIDC_PROVIDER_ERROR_KEYS as KEYS } from "@calcom/features/auth/oidc/lib/oidcProviderErrorKeys";
 import { ErrorCode } from "@calcom/lib/errorCodes";
 import { ErrorWithCode } from "@calcom/lib/errors";
 import type { PrismaClient } from "@calcom/prisma";
@@ -178,7 +179,7 @@ describe("PrismaOidcProviderRepository", () => {
       expect(result).toEqual(adminRow);
     });
 
-    it("turns a duplicate issuer and client ID into an error that names the issuer and not the secret", async () => {
+    it("turns a duplicate issuer and client ID into the duplicate key, with nothing from the Prisma error", async () => {
       // Prisma prints the failed write in its message, so the raw error holds the ciphertext.
       prismaMock.oidcProvider.create.mockRejectedValue(
         prismaError("P2002", `Unique constraint failed. data: { clientSecretEncrypted: "${CIPHERTEXT}" }`)
@@ -188,8 +189,7 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain("https://idp.example.com/realms/cal");
-      expect((error as ErrorWithCode).message).not.toContain(CIPHERTEXT);
+      expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
     });
 
     it("passes an error that is not a unique-constraint error through unchanged", async () => {
@@ -223,7 +223,7 @@ describe("PrismaOidcProviderRepository", () => {
       });
     });
 
-    it("turns a duplicate issuer and client ID into a BadRequest error", async () => {
+    it("turns a duplicate issuer and client ID into a BadRequest with the duplicate key", async () => {
       prismaMock.oidcProvider.update.mockRejectedValue(prismaError("P2002", "Unique constraint failed"));
 
       const error = await repository
@@ -231,7 +231,7 @@ describe("PrismaOidcProviderRepository", () => {
         .catch((e: unknown) => e);
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain("https://other.example.com");
+      expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
     });
 
     it("turns an unknown id into a NotFound error", async () => {
@@ -241,6 +241,7 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
     });
   });
 
@@ -263,6 +264,8 @@ describe("PrismaOidcProviderRepository", () => {
       const error = await repository.setEnabled("missing", true, ADMIN_ID).catch((e: unknown) => e);
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
     });
   });
 
@@ -331,10 +334,11 @@ describe("PrismaOidcProviderRepository", () => {
 
         expect(error).toBeInstanceOf(ErrorWithCode);
         expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+        expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
         expect(tx.oidcProvider.update).not.toHaveBeenCalled();
       });
 
-      it("turns a duplicate issuer and client ID into a BadRequest naming the new issuer and not the secret", async () => {
+      it("turns a duplicate issuer and client ID into a BadRequest with the duplicate key, with nothing from the Prisma error", async () => {
         givenCurrentState({ enabled: false, issuer: adminRow.issuer });
         tx.oidcProvider.update.mockRejectedValue(
           prismaError("P2002", `Unique constraint failed. data: { clientSecretEncrypted: "${CIPHERTEXT}" }`)
@@ -345,8 +349,7 @@ describe("PrismaOidcProviderRepository", () => {
           .catch((e: unknown) => e);
 
         expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-        expect((error as ErrorWithCode).message).toContain(NEW_ISSUER);
-        expect((error as ErrorWithCode).message).not.toContain(CIPHERTEXT);
+        expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
       });
     });
 
@@ -399,6 +402,8 @@ describe("PrismaOidcProviderRepository", () => {
           .catch((e: unknown) => e);
 
         expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+        expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
       });
     });
   });
@@ -453,6 +458,7 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
       expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
     });
 
@@ -484,7 +490,7 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain("nothing was deleted");
+      expect((error as ErrorWithCode).message).toBe(KEYS.changedConcurrently);
     });
 
     it("rejects the transaction and deletes nothing when counting the linked users fails", async () => {

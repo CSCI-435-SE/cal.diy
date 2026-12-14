@@ -1,3 +1,4 @@
+import { OIDC_PROVIDER_ERROR_KEYS } from "@calcom/features/auth/oidc/lib/oidcProviderErrorKeys";
 import type {
   OidcProviderCreateDto,
   OidcProviderDto,
@@ -85,7 +86,7 @@ export class PrismaOidcProviderRepository {
     try {
       return await this.prismaClient.oidcProvider.create({ data, select: adminSelect });
     } catch (error) {
-      throw this.toRepositoryError(error, { issuer: data.issuer });
+      throw this.toRepositoryError(error, {});
     }
   }
 
@@ -93,7 +94,7 @@ export class PrismaOidcProviderRepository {
     try {
       return await this.prismaClient.oidcProvider.update({ where: { id }, data, select: adminSelect });
     } catch (error) {
-      throw this.toRepositoryError(error, { id, issuer: data.issuer });
+      throw this.toRepositoryError(error, { id });
     }
   }
 
@@ -118,7 +119,7 @@ export class PrismaOidcProviderRepository {
     expected: { enabled: boolean; issuer: string },
     data: OidcProviderUpdateDto
   ): Promise<OidcProviderDto | null> {
-    return this.updateLockedIfMatches(id, expected, data, data.issuer);
+    return this.updateLockedIfMatches(id, expected, data);
   }
 
   /**
@@ -149,7 +150,7 @@ export class PrismaOidcProviderRepository {
     return this.prismaClient.$transaction(async (tx) => {
       const provider = await tx.oidcProvider.findUnique({ where: { id }, select: { enabled: true } });
       if (!provider) {
-        throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
+        throw ErrorWithCode.Factory.NotFound(OIDC_PROVIDER_ERROR_KEYS.notFound);
       }
       if (provider.enabled) return { deleted: false, reason: "enabled" };
 
@@ -160,9 +161,7 @@ export class PrismaOidcProviderRepository {
       // provider between the read above and this statement.
       const { count } = await tx.oidcProvider.deleteMany({ where: { id, enabled: false } });
       if (count === 0) {
-        throw ErrorWithCode.Factory.BadRequest(
-          `OIDC provider ${id} was enabled or removed while it was being deleted; nothing was deleted`
-        );
+        throw ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.changedConcurrently);
       }
       return { deleted: true };
     });
@@ -185,8 +184,7 @@ export class PrismaOidcProviderRepository {
   private async updateLockedIfMatches(
     id: string,
     expected: { enabled?: boolean; issuer: string },
-    data: OidcProviderUpdateDto & { enabled?: boolean },
-    issuerForError?: string
+    data: OidcProviderUpdateDto & { enabled?: boolean }
   ): Promise<OidcProviderDto | null> {
     try {
       return await this.prismaClient.$transaction(async (tx) => {
@@ -196,28 +194,25 @@ export class PrismaOidcProviderRepository {
           select: { enabled: true, issuer: true },
         });
         if (!current) {
-          throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
+          throw ErrorWithCode.Factory.NotFound(OIDC_PROVIDER_ERROR_KEYS.notFound);
         }
         if (current.issuer !== expected.issuer) return null;
         if (expected.enabled !== undefined && current.enabled !== expected.enabled) return null;
         return tx.oidcProvider.update({ where: { id }, data, select: adminSelect });
       });
     } catch (error) {
-      throw this.toRepositoryError(error, { id, issuer: issuerForError });
+      throw this.toRepositoryError(error, { id });
     }
   }
 
-  // The message is built from the id and the issuer only. A Prisma error can print the
-  // values of the failed write, and those include the ciphertext of the secret.
-  private toRepositoryError(error: unknown, context: { id?: string; issuer?: string }): unknown {
+  // Known errors become fixed translation keys and nothing from the Prisma error is kept, because a
+  // Prisma error can print the values of the failed write, and those include the ciphertext of the secret.
+  private toRepositoryError(error: unknown, context: { id?: string }): unknown {
     if (isPrismaError(error, "P2002")) {
-      const issuer = context.issuer ? ` ${context.issuer}` : "";
-      return ErrorWithCode.Factory.BadRequest(
-        `An OIDC provider with the issuer${issuer} and this client ID already exists`
-      );
+      return ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.duplicateIssuerAndClientId);
     }
     if (isPrismaError(error, "P2025") && context.id) {
-      return ErrorWithCode.Factory.NotFound(`OIDC provider ${context.id} not found`);
+      return ErrorWithCode.Factory.NotFound(OIDC_PROVIDER_ERROR_KEYS.notFound);
     }
     return error;
   }
