@@ -371,6 +371,17 @@ describe("OidcSignInService", () => {
       expect(signInRepository.updateMetadata).not.toHaveBeenCalled();
     });
 
+    it("does not show a dismissed notice again when a later login sends the same new email", async () => {
+      signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(99);
+      signInRepository.findMetadataById.mockResolvedValue({
+        oidcEmailChangeNotice: { ...notice, date: "2026-12-01T00:00:00.000Z", dismissed: true },
+      });
+
+      await signIn(newEmailClaims);
+
+      expect(signInRepository.updateMetadata).not.toHaveBeenCalled();
+    });
+
     it("replaces a stored notice for another new email", async () => {
       signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails.mockResolvedValue(99);
       signInRepository.findMetadataById.mockResolvedValue({

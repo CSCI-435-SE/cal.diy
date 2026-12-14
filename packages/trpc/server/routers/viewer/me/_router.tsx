@@ -17,6 +17,11 @@ export const meRouter = router({
     const handler = (await import("./deleteMeWithoutPassword.handler")).deleteMeWithoutPasswordHandler;
     return handler({ ctx });
   }),
+  dismissOidcEmailChangeNotice: authedProcedure.mutation(async ({ ctx }) => {
+    const handler = (await import("./dismissOidcEmailChangeNotice.handler"))
+      .dismissOidcEmailChangeNoticeHandler;
+    return handler({ ctx });
+  }),
   get,
   getUserTopBanners: authedProcedure.query(async ({ ctx }) => {
     const handler = (await import("./getUserTopBanners.handler")).getUserTopBannersHandler;
