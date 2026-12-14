@@ -8,7 +8,8 @@ import { getOidcAccountProviderId, PrismaOidcProviderRepository } from "./Prisma
 const CIPHERTEXT = "iv:ciphertext-of-the-client-secret";
 
 const tx = {
-  oidcProvider: { findUnique: vi.fn(), delete: vi.fn(), deleteMany: vi.fn() },
+  $queryRaw: vi.fn(),
+  oidcProvider: { findUnique: vi.fn(), update: vi.fn(), delete: vi.fn(), deleteMany: vi.fn() },
   account: { deleteMany: vi.fn(), findMany: vi.fn() },
 };
 
@@ -262,6 +263,143 @@ describe("PrismaOidcProviderRepository", () => {
       const error = await repository.setEnabled("missing", true, ADMIN_ID).catch((e: unknown) => e);
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+    });
+  });
+
+  describe("guarded writes (#152 issuer guard)", () => {
+    const NEW_ISSUER = "https://other.example.com/realms/cal";
+
+    function givenCurrentState(state: { enabled: boolean; issuer: string } | null) {
+      tx.$queryRaw.mockResolvedValue([]);
+      tx.oidcProvider.findUnique.mockResolvedValue(state);
+      tx.oidcProvider.update.mockImplementation(async ({ data }) => ({ ...adminRow, ...data }));
+    }
+
+    function expectRowLockedBeforeRead(id: string) {
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+      const [sqlParts, ...values] = tx.$queryRaw.mock.calls[0];
+      expect(sqlParts.join("?")).toBe('SELECT id FROM "OidcProvider" WHERE id = ? FOR UPDATE');
+      expect(values).toEqual([id]);
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.oidcProvider.findUnique.mock.invocationCallOrder[0]
+      );
+      expect(tx.oidcProvider.findUnique).toHaveBeenCalledWith({
+        where: { id },
+        select: { enabled: true, issuer: true },
+      });
+    }
+
+    describe("updateIfUnchanged", () => {
+      const expected = { enabled: false, issuer: adminRow.issuer };
+      const changes = { issuer: NEW_ISSUER, updatedById: ADMIN_ID };
+
+      it("locks the row, re-reads it in the same transaction, and updates when nothing changed", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+
+        const result = await repository.updateIfUnchanged("prov_1", expected, changes);
+
+        expectRowLockedBeforeRead("prov_1");
+        const args = tx.oidcProvider.update.mock.calls[0][0];
+        expect(args.where).toEqual({ id: "prov_1" });
+        expect(args.data).toEqual(changes);
+        expect(args.select).not.toHaveProperty("clientSecretEncrypted");
+        expect(args.select.position).toBe(true);
+        expect(result?.issuer).toBe(NEW_ISSUER);
+        expect(prismaMock.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("returns null and writes nothing when another admin enabled the provider in the meantime", async () => {
+        givenCurrentState({ enabled: true, issuer: adminRow.issuer });
+
+        await expect(repository.updateIfUnchanged("prov_1", expected, changes)).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("returns null and writes nothing when another admin changed the issuer in the meantime", async () => {
+        givenCurrentState({ enabled: false, issuer: "https://changed.example.com" });
+
+        await expect(repository.updateIfUnchanged("prov_1", expected, changes)).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("throws NotFound and writes nothing for an unknown id", async () => {
+        givenCurrentState(null);
+
+        const error = await repository
+          .updateIfUnchanged("missing", expected, changes)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(ErrorWithCode);
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("turns a duplicate issuer and client ID into a BadRequest naming the new issuer and not the secret", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+        tx.oidcProvider.update.mockRejectedValue(
+          prismaError("P2002", `Unique constraint failed. data: { clientSecretEncrypted: "${CIPHERTEXT}" }`)
+        );
+
+        const error = await repository
+          .updateIfUnchanged("prov_1", expected, { ...changes, clientSecretEncrypted: CIPHERTEXT })
+          .catch((e: unknown) => e);
+
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+        expect((error as ErrorWithCode).message).toContain(NEW_ISSUER);
+        expect((error as ErrorWithCode).message).not.toContain(CIPHERTEXT);
+      });
+    });
+
+    describe("setEnabledIfIssuerUnchanged", () => {
+      it("locks the row and enables the provider when the issuer is still the checked one", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+
+        const result = await repository.setEnabledIfIssuerUnchanged(
+          "prov_1",
+          adminRow.issuer,
+          true,
+          ADMIN_ID
+        );
+
+        expectRowLockedBeforeRead("prov_1");
+        expect(tx.oidcProvider.update.mock.calls[0][0].data).toEqual({
+          enabled: true,
+          updatedById: ADMIN_ID,
+        });
+        expect(result?.enabled).toBe(true);
+      });
+
+      it("returns null and does not enable when the issuer changed after it was checked", async () => {
+        givenCurrentState({ enabled: false, issuer: NEW_ISSUER });
+
+        await expect(
+          repository.setEnabledIfIssuerUnchanged("prov_1", adminRow.issuer, true, ADMIN_ID)
+        ).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("does not compare the enabled state, so enabling an already enabled provider still succeeds", async () => {
+        givenCurrentState({ enabled: true, issuer: adminRow.issuer });
+
+        const result = await repository.setEnabledIfIssuerUnchanged(
+          "prov_1",
+          adminRow.issuer,
+          true,
+          ADMIN_ID
+        );
+
+        expect(result?.enabled).toBe(true);
+      });
+
+      it("throws NotFound for an unknown id", async () => {
+        givenCurrentState(null);
+
+        const error = await repository
+          .setEnabledIfIssuerUnchanged("missing", adminRow.issuer, true, ADMIN_ID)
+          .catch((e: unknown) => e);
+
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+      });
     });
   });
 

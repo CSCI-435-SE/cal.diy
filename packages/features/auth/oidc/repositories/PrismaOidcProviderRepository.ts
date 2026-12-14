@@ -109,6 +109,31 @@ export class PrismaOidcProviderRepository {
     }
   }
 
+  /**
+   * Updates the provider only if it still has the enabled state and issuer the caller read. Returns
+   * null, and writes nothing, when either changed in the meantime.
+   */
+  async updateIfUnchanged(
+    id: string,
+    expected: { enabled: boolean; issuer: string },
+    data: OidcProviderUpdateDto
+  ): Promise<OidcProviderDto | null> {
+    return this.updateLockedIfMatches(id, expected, data, data.issuer);
+  }
+
+  /**
+   * Sets the enabled state only if the provider still has the issuer the caller read. Returns null,
+   * and writes nothing, when the issuer changed in the meantime.
+   */
+  async setEnabledIfIssuerUnchanged(
+    id: string,
+    expectedIssuer: string,
+    enabled: boolean,
+    updatedById: number
+  ): Promise<OidcProviderDto | null> {
+    return this.updateLockedIfMatches(id, { issuer: expectedIssuer }, { enabled, updatedById });
+  }
+
   async countLinkedAccounts(id: string): Promise<number> {
     return countDistinctLinkedUsers(this.prismaClient, id);
   }
@@ -152,6 +177,34 @@ export class PrismaOidcProviderRepository {
       await tx.account.deleteMany({ where: { provider: getOidcAccountProviderId(id) } });
       await tx.oidcProvider.delete({ where: { id } });
     });
+  }
+
+  // The row lock makes every other guarded write to this provider wait until this transaction ends,
+  // so the state compared below cannot change before the update. This is what keeps an enabled
+  // provider from ending up with an issuer that never passed discovery (#152).
+  private async updateLockedIfMatches(
+    id: string,
+    expected: { enabled?: boolean; issuer: string },
+    data: OidcProviderUpdateDto & { enabled?: boolean },
+    issuerForError?: string
+  ): Promise<OidcProviderDto | null> {
+    try {
+      return await this.prismaClient.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "OidcProvider" WHERE id = ${id} FOR UPDATE`;
+        const current = await tx.oidcProvider.findUnique({
+          where: { id },
+          select: { enabled: true, issuer: true },
+        });
+        if (!current) {
+          throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
+        }
+        if (current.issuer !== expected.issuer) return null;
+        if (expected.enabled !== undefined && current.enabled !== expected.enabled) return null;
+        return tx.oidcProvider.update({ where: { id }, data, select: adminSelect });
+      });
+    } catch (error) {
+      throw this.toRepositoryError(error, { id, issuer: issuerForError });
+    }
   }
 
   // The message is built from the id and the issuer only. A Prisma error can print the

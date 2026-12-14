@@ -36,7 +36,9 @@ const providerRepository = {
   findById: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
+  updateIfUnchanged: vi.fn(),
   setEnabled: vi.fn(),
+  setEnabledIfIssuerUnchanged: vi.fn(),
   deleteIfDisabledAndUnlinked: vi.fn(),
 };
 const discoveryService = { testDiscovery: vi.fn() };
@@ -90,7 +92,9 @@ async function captureError(run: () => Promise<unknown>): Promise<unknown> {
 function expectNoWrite() {
   expect(providerRepository.create).not.toHaveBeenCalled();
   expect(providerRepository.update).not.toHaveBeenCalled();
+  expect(providerRepository.updateIfUnchanged).not.toHaveBeenCalled();
   expect(providerRepository.setEnabled).not.toHaveBeenCalled();
+  expect(providerRepository.setEnabledIfIssuerUnchanged).not.toHaveBeenCalled();
   expect(providerRepository.deleteIfDisabledAndUnlinked).not.toHaveBeenCalled();
 }
 
@@ -101,7 +105,13 @@ beforeEach(() => {
   providerRepository.findById.mockResolvedValue(providerRow());
   providerRepository.create.mockImplementation(async (data) => providerRow({ ...data, id: "prov_new" }));
   providerRepository.update.mockImplementation(async (id, data) => providerRow({ id, ...data }));
+  providerRepository.updateIfUnchanged.mockImplementation(async (id, _expected, data) =>
+    providerRow({ id, ...data })
+  );
   providerRepository.setEnabled.mockImplementation(async (id, enabled) => providerRow({ id, enabled }));
+  providerRepository.setEnabledIfIssuerUnchanged.mockImplementation(async (id, _issuer, enabled) =>
+    providerRow({ id, enabled })
+  );
   discoveryService.testDiscovery.mockResolvedValue({ status: "ok" });
 });
 
@@ -337,10 +347,12 @@ describe("OidcProviderService", () => {
       const result = await service.update("prov_1", { issuer: NEW_ISSUER }, ADMIN_ID);
 
       expect(discoveryService.testDiscovery).toHaveBeenCalledWith(NEW_ISSUER);
-      expect(providerRepository.update).toHaveBeenCalledWith("prov_1", {
-        issuer: NEW_ISSUER,
-        updatedById: ADMIN_ID,
-      });
+      expect(providerRepository.updateIfUnchanged).toHaveBeenCalledWith(
+        "prov_1",
+        { enabled: true, issuer: ISSUER },
+        { issuer: NEW_ISSUER, updatedById: ADMIN_ID }
+      );
+      expect(providerRepository.update).not.toHaveBeenCalled();
       expect(result).toMatchObject({ saved: true, discovery: { status: "ok" } });
     });
 
@@ -376,6 +388,63 @@ describe("OidcProviderService", () => {
       expect(discoveryService.testDiscovery).not.toHaveBeenCalled();
       expect(result).toMatchObject({ saved: true, discovery: null });
     });
+
+    describe("concurrent changes (issuer guard)", () => {
+      it("guards an issuer change of a disabled provider on the state it read", async () => {
+        providerRepository.findById.mockResolvedValue(providerRow({ enabled: false }));
+
+        await service.update("prov_1", { issuer: NEW_ISSUER }, ADMIN_ID);
+
+        expect(providerRepository.updateIfUnchanged).toHaveBeenCalledWith(
+          "prov_1",
+          { enabled: false, issuer: ISSUER },
+          { issuer: NEW_ISSUER, updatedById: ADMIN_ID }
+        );
+        expect(providerRepository.update).not.toHaveBeenCalled();
+      });
+
+      it("guards an issuer sent unchanged, so it cannot overwrite an issuer another admin just changed", async () => {
+        providerRepository.findById.mockResolvedValue(providerRow({ enabled: true }));
+
+        await service.update("prov_1", { issuer: ISSUER, displayName: "x" }, ADMIN_ID);
+
+        expect(providerRepository.updateIfUnchanged).toHaveBeenCalledWith(
+          "prov_1",
+          { enabled: true, issuer: ISSUER },
+          expect.objectContaining({ issuer: ISSUER })
+        );
+      });
+
+      it("uses the plain update, last write wins, when the change has no issuer", async () => {
+        providerRepository.findById.mockResolvedValue(providerRow({ enabled: true }));
+
+        await service.update("prov_1", { clientId: "other", displayName: "x" }, ADMIN_ID);
+
+        expect(providerRepository.update).toHaveBeenCalledTimes(1);
+        expect(providerRepository.updateIfUnchanged).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["another admin enabled it after this update read it as disabled", providerRow({ enabled: false })],
+        [
+          "another admin changed its issuer after this update passed discovery",
+          providerRow({ enabled: true }),
+        ],
+      ])("refuses the issuer change and saves nothing when %s", async (_, existing) => {
+        providerRepository.findById.mockResolvedValue(existing);
+        providerRepository.updateIfUnchanged.mockResolvedValue(null);
+
+        const error = await captureError(() =>
+          service.update("prov_1", { issuer: NEW_ISSUER, clientSecret: SECRET }, ADMIN_ID)
+        );
+
+        expect(error).toBeInstanceOf(ErrorWithCode);
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+        expect((error as Error).message).toContain("Nothing was saved");
+        expect(providerRepository.update).not.toHaveBeenCalled();
+        expectNoSecretIn(error);
+      });
+    });
   });
 
   describe("setEnabled", () => {
@@ -383,9 +452,26 @@ describe("OidcProviderService", () => {
       const result = await service.setEnabled("prov_1", true, ADMIN_ID);
 
       expect(discoveryService.testDiscovery).toHaveBeenCalledWith(ISSUER);
-      expect(providerRepository.setEnabled).toHaveBeenCalledWith("prov_1", true, ADMIN_ID);
+      expect(providerRepository.setEnabledIfIssuerUnchanged).toHaveBeenCalledWith(
+        "prov_1",
+        ISSUER,
+        true,
+        ADMIN_ID
+      );
+      expect(providerRepository.setEnabled).not.toHaveBeenCalled();
       expect(result).toMatchObject({ saved: true, provider: { enabled: true }, discovery: { status: "ok" } });
       expect(result.provider.callbackUrl).toBe(callbackUrl("prov_1"));
+    });
+
+    it("does not enable when another admin changed the issuer after discovery passed", async () => {
+      providerRepository.setEnabledIfIssuerUnchanged.mockResolvedValue(null);
+
+      const error = await captureError(() => service.setEnabled("prov_1", true, ADMIN_ID));
+
+      expect(error).toBeInstanceOf(ErrorWithCode);
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+      expect((error as Error).message).toContain("Nothing was saved");
+      expect(providerRepository.setEnabled).not.toHaveBeenCalled();
     });
 
     it.each(
@@ -414,6 +500,7 @@ describe("OidcProviderService", () => {
 
       expect(discoveryService.testDiscovery).not.toHaveBeenCalled();
       expect(providerRepository.setEnabled).toHaveBeenCalledWith("prov_1", false, ADMIN_ID);
+      expect(providerRepository.setEnabledIfIssuerUnchanged).not.toHaveBeenCalled();
       expect(providerRepository.update).not.toHaveBeenCalled();
       expect(providerRepository.deleteIfDisabledAndUnlinked).not.toHaveBeenCalled();
       expect(result).toMatchObject({ saved: true, provider: { enabled: false }, discovery: null });

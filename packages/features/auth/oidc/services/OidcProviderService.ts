@@ -44,6 +44,13 @@ function toResponse(provider: OidcProviderDto): OidcProviderWithCallbackUrlDto {
   };
 }
 
+// ErrorCode has no conflict code, so this is a BadRequest (HTTP 400) with a message that says what to do.
+function concurrentChangeError(id: string): ErrorWithCode {
+  return ErrorWithCode.Factory.BadRequest(
+    `OIDC provider ${id} was changed by someone else while this change was being saved. Nothing was saved; reload the provider and try again.`
+  );
+}
+
 export const MAX_OIDC_PROVIDERS = 10;
 
 export type OidcProviderCreateInput = z.input<typeof oidcProviderCreateSchema>;
@@ -52,7 +59,14 @@ export type OidcProviderUpdateInput = z.input<typeof oidcProviderUpdateSchema>;
 export interface IOidcProviderServiceDeps {
   providerRepository: Pick<
     PrismaOidcProviderRepository,
-    "list" | "findById" | "create" | "update" | "setEnabled" | "deleteIfDisabledAndUnlinked"
+    | "list"
+    | "findById"
+    | "create"
+    | "update"
+    | "updateIfUnchanged"
+    | "setEnabled"
+    | "setEnabledIfIssuerUnchanged"
+    | "deleteIfDisabledAndUnlinked"
   >;
   discoveryService: Pick<OidcDiscoveryService, "testDiscovery">;
 }
@@ -107,9 +121,25 @@ export class OidcProviderService {
     if (clientSecret !== undefined) {
       changes.clientSecretEncrypted = encryptOidcClientSecret(clientSecret);
     }
+
+    if (settings.issuer === undefined) {
+      const provider = await this.callRepository("update", () =>
+        this.deps.providerRepository.update(id, changes)
+      );
+      return { saved: true, provider: toResponse(provider), discovery };
+    }
+
+    // The decision above (check or no check) rests on the enabled state and issuer read earlier. If
+    // another admin enabled the provider or changed its issuer since, the write is refused instead of
+    // leaving an enabled provider with an unchecked issuer.
     const provider = await this.callRepository("update", () =>
-      this.deps.providerRepository.update(id, changes)
+      this.deps.providerRepository.updateIfUnchanged(
+        id,
+        { enabled: existing.enabled, issuer: existing.issuer },
+        changes
+      )
     );
+    if (!provider) throw concurrentChangeError(id);
     return { saved: true, provider: toResponse(provider), discovery };
   }
 
@@ -126,9 +156,11 @@ export class OidcProviderService {
     const discovery = await this.deps.discoveryService.testDiscovery(existing.issuer);
     if (discovery.status !== "ok") return { saved: false, provider: toResponse(existing), discovery };
 
+    // Enables only if the issuer is still the one that just passed discovery.
     const provider = await this.callRepository("enable", () =>
-      this.deps.providerRepository.setEnabled(id, true, updatedById)
+      this.deps.providerRepository.setEnabledIfIssuerUnchanged(id, existing.issuer, true, updatedById)
     );
+    if (!provider) throw concurrentChangeError(id);
     return { saved: true, provider: toResponse(provider), discovery };
   }
 
