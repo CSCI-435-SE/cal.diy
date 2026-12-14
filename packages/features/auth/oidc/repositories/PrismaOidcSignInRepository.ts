@@ -2,6 +2,8 @@ import type {
   OidcAccountKeyDto,
   OidcAccountLinkDto,
   OidcEmailChangeNoticeDto,
+  OidcInviteAcceptDto,
+  OidcInvitedTeamDto,
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
   OidcNewUserDto,
@@ -50,6 +52,10 @@ export class PrismaOidcSignInRepository {
         ...linkedUserSelect,
         role: true,
         emailVerified: true,
+        username: true,
+        invitedTo: true,
+        // Only whether a password row exists. The hash is never read.
+        password: { select: { userId: true } },
         accounts: {
           where: { provider: { startsWith: OIDC_ACCOUNT_PROVIDER_PREFIX } },
           select: { id: true },
@@ -66,7 +72,62 @@ export class PrismaOidcSignInRepository {
       role: user.role,
       emailVerified: user.emailVerified !== null,
       hasOidcAccount: user.accounts.length > 0,
+      hasPassword: user.password !== null,
+      hasUsername: user.username !== null,
+      invitedTo: user.invitedTo,
     };
+  }
+
+  async findTeamByIdAndMemberUserId(teamId: number, userId: number): Promise<OidcInvitedTeamDto | null> {
+    return this.prismaClient.team.findFirst({
+      where: { id: teamId, members: { some: { userId } } },
+      select: {
+        id: true,
+        parentId: true,
+        isOrganization: true,
+        organizationSettings: { select: { orgAutoAcceptEmail: true } },
+        parent: {
+          select: { id: true, organizationSettings: { select: { orgAutoAcceptEmail: true } } },
+        },
+      },
+    });
+  }
+
+  /**
+   * Returns false when the user is no longer an invited row, or when the username or the
+   * (provider, sub) pair is already taken.
+   */
+  async acceptInviteWithAccount(data: OidcInviteAcceptDto): Promise<boolean> {
+    try {
+      // One statement, so that the Account row exists only together with the accepted user. The
+      // filter repeats the invited state: a row that was completed since the lookup is not written.
+      await this.prismaClient.user.update({
+        where: { id: data.userId, email: data.email, emailVerified: null, username: null },
+        data: {
+          emailVerified: new Date(),
+          name: data.name,
+          username: data.username,
+          accounts: {
+            create: {
+              type: "oauth",
+              provider: data.provider,
+              providerAccountId: data.providerAccountId,
+              providerEmail: data.email,
+            },
+          },
+        },
+        select: { id: true },
+      });
+      return true;
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === "P2002" || error.code === "P2025")
+      ) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async findUserIdBySecondaryEmail(email: string): Promise<number | null> {

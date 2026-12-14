@@ -12,6 +12,10 @@ export interface OidcLinkCandidateDto extends OidcLinkedUserDto {
   emailVerified: boolean;
   /** True when the user has an Account row of any OIDC provider. */
   hasOidcAccount: boolean;
+  hasPassword: boolean;
+  hasUsername: boolean;
+  /** The team of the invite that created the user, when an invite did. */
+  invitedTo: number | null;
 }
 
 /** One identity at one provider: the value of `Account.provider` and the provider's `sub`. */
@@ -29,6 +33,23 @@ export interface OidcNewUserDto extends OidcAccountKeyDto {
   email: string;
   name: string;
   username: string;
+}
+
+export interface OidcInviteAcceptDto extends OidcNewUserDto {
+  userId: number;
+}
+
+interface OidcOrganizationSettingsDto {
+  orgAutoAcceptEmail: string;
+}
+
+/** A team as the membership helper of the sign-up flow reads it. */
+export interface OidcInvitedTeamDto {
+  id: number;
+  parentId: number | null;
+  isOrganization: boolean;
+  organizationSettings: OidcOrganizationSettingsDto | null;
+  parent: { id: number; organizationSettings: OidcOrganizationSettingsDto | null } | null;
 }
 
 /** Stored on the user when the provider sent a new email that Cal.diy cannot use (#131 criterion 31). */

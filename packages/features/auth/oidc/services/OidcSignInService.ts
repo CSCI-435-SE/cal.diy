@@ -1,6 +1,7 @@
 import process from "node:process";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import type { PrismaOidcSignInRepository } from "@calcom/features/auth/oidc/repositories/PrismaOidcSignInRepository";
+import { createOrUpdateMemberships } from "@calcom/features/auth/signup/utils/createOrUpdateMemberships";
 import type { IFeatureRepository } from "@calcom/features/flags/repositories/PrismaFeatureRepository";
 import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
 import type {
@@ -80,6 +81,27 @@ function canAutoLink(
   return candidate.emailVerified;
 }
 
+/**
+ * An invited row as the sign-up code knows it: no password, no verified email and no username
+ * (#131 criterion 29). When sign-up is off this is the only gate to the row, so the other
+ * conditions reject every row that shows a sign of use.
+ */
+function isInvited(address: OidcEmailAddress, candidate: OidcLinkCandidateDto): boolean {
+  // The same reason as in canAutoLink: a lower-cased claim can equal the email of another person.
+  if (!address.isAscii) return false;
+  if (candidate.role !== "USER") return false;
+  if (candidate.hasOidcAccount || candidate.twoFactorEnabled) return false;
+  return !candidate.hasPassword && !candidate.emailVerified && !candidate.hasUsername;
+}
+
+function readName(claims: Record<string, unknown>, address: OidcEmailAddress): string {
+  return readText(claims.name) ?? readText(claims.preferred_username) ?? address.localPart;
+}
+
+function buildUsername(name: string): string {
+  return `${slugify(name)}-${randomString(USERNAME_SUFFIX_LENGTH).toLowerCase()}`;
+}
+
 export type OidcSignInError =
   | "unknown-provider"
   | "missing-email"
@@ -112,6 +134,8 @@ export interface IOidcSignInServiceDeps {
     | "findUserIdByEmailIgnoreCaseIncludeSecondaryEmails"
     | "updateEmail"
     | "saveEmailChangeNotice"
+    | "findTeamByIdAndMemberUserId"
+    | "acceptInviteWithAccount"
     | "createAccount"
     | "createUserWithAccount"
   >;
@@ -149,7 +173,7 @@ export class OidcSignInService {
       address.email
     );
     if (existingUserId !== null) {
-      return this.linkExistingUser(oidcProvider, { provider, providerAccountId }, address);
+      return this.linkExistingUser(oidcProvider, { provider, providerAccountId }, address, claims);
     }
 
     if (await this.isSignupDisabledSiteWide()) return this.reject("oidc-signup-not-allowed", provider);
@@ -157,13 +181,13 @@ export class OidcSignInService {
       return this.reject("oidc-signup-not-allowed", provider);
     }
 
-    const name = readText(claims.name) ?? readText(claims.preferred_username) ?? address.localPart;
+    const name = readName(claims, address);
     const newUser = await this.deps.signInRepository.createUserWithAccount({
       provider,
       providerAccountId,
       email: address.email,
       name,
-      username: `${slugify(name)}-${randomString(USERNAME_SUFFIX_LENGTH).toLowerCase()}`,
+      username: buildUsername(name),
     });
     // Another request took the email or this sub between the lookups and the write.
     if (!newUser) return this.reject("oidc-account-exists", provider);
@@ -174,12 +198,16 @@ export class OidcSignInService {
   private async linkExistingUser(
     oidcProvider: OidcSignInProvider,
     accountKey: OidcAccountKeyDto,
-    address: OidcEmailAddress
+    address: OidcEmailAddress,
+    claims: Record<string, unknown>
   ): Promise<OidcSignInResult> {
     const { provider } = accountKey;
     // Only the primary email can link. A secondary email can be an address that its user never proved.
     const candidate = await this.deps.signInRepository.findUserByEmail(address.email);
-    if (!candidate || !canAutoLink(oidcProvider, address, candidate)) {
+    if (!candidate) return this.reject("oidc-account-exists", provider);
+    // An invite needs no owned domain, because the admin or the team chose that exact email.
+    const invited = isInvited(address, candidate);
+    if (!invited && !canAutoLink(oidcProvider, address, candidate)) {
       return this.reject("oidc-account-exists", provider);
     }
     // A secondary email row with the address means that the email does not name one user.
@@ -187,6 +215,7 @@ export class OidcSignInService {
     if (secondaryEmailUserId !== null) return this.reject("oidc-account-exists", provider);
     // After the link conditions, so that only a login that could link learns the lock state.
     if (candidate.locked) return this.reject("user-account-locked", provider);
+    if (invited) return this.acceptInvite(accountKey, address, candidate, claims);
 
     const created = await this.deps.signInRepository.createAccount({
       ...accountKey,
@@ -210,6 +239,65 @@ export class OidcSignInService {
       },
       isNewUser: false,
     };
+  }
+
+  /**
+   * A verified login with the invited email accepts the invite (#131 criterion 29, course staff
+   * Q8). The sign-up rules do not apply. No second user is created.
+   */
+  private async acceptInvite(
+    accountKey: OidcAccountKeyDto,
+    address: OidcEmailAddress,
+    candidate: OidcLinkCandidateDto,
+    claims: Record<string, unknown>
+  ): Promise<OidcSignInResult> {
+    const { provider } = accountKey;
+    const name = readName(claims, address);
+    const accepted = await this.deps.signInRepository.acceptInviteWithAccount({
+      ...accountKey,
+      userId: candidate.id,
+      email: address.email,
+      name,
+      username: buildUsername(name),
+    });
+    if (!accepted) {
+      // The row changed or this sub was written since the lookup. It is the same login twice only
+      // if the Account row is this user's.
+      const winner = await this.deps.signInRepository.findUserByAccount(accountKey);
+      if (winner?.id !== candidate.id) return this.reject("oidc-account-exists", provider);
+    }
+    if (accepted && candidate.invitedTo !== null) {
+      await this.joinInvitedTeam(candidate.id, candidate.invitedTo, provider);
+    }
+
+    log.info("OIDC login accepted an invite", { provider, userId: candidate.id });
+    return {
+      allowed: true,
+      user: {
+        id: candidate.id,
+        email: candidate.email,
+        twoFactorEnabled: candidate.twoFactorEnabled,
+        locked: candidate.locked,
+      },
+      isNewUser: false,
+    };
+  }
+
+  private async joinInvitedTeam(userId: number, teamId: number, provider: string): Promise<void> {
+    try {
+      // invitedTo stays on the user after an invite is withdrawn. Only a team that still has a
+      // membership row for the user is joined, so the login never creates a membership.
+      const team = await this.deps.signInRepository.findTeamByIdAndMemberUserId(teamId, userId);
+      if (!team) return;
+      await createOrUpdateMemberships({ user: { id: userId }, team });
+    } catch (error) {
+      // The user is accepted and can accept the pending membership on the Teams page.
+      log.warn("OIDC invite: the team membership was not accepted", {
+        provider,
+        userId,
+        error: error instanceof Error ? error.name : "unknown",
+      });
+    }
   }
 
   /**

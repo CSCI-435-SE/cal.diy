@@ -7,6 +7,7 @@ const prismaMock = {
   account: { findUnique: vi.fn(), create: vi.fn() },
   user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   secondaryEmail: { findUnique: vi.fn() },
+  team: { findFirst: vi.fn() },
 };
 
 const repository = new PrismaOidcSignInRepository(prismaMock as unknown as PrismaClient);
@@ -104,6 +105,9 @@ describe("PrismaOidcSignInRepository", () => {
       locked: false,
       role: "ADMIN",
       emailVerified: new Date("2026-01-01T00:00:00Z"),
+      username: "ada",
+      invitedTo: null,
+      password: { userId: 42 },
       accounts: [],
     };
 
@@ -126,6 +130,26 @@ describe("PrismaOidcSignInRepository", () => {
         role: "ADMIN",
         emailVerified: true,
         hasOidcAccount: false,
+        hasPassword: true,
+        hasUsername: true,
+        invitedTo: null,
+      });
+    });
+
+    it("reports an invited row: no password, no username, and the team of the invite (#131 criterion 29)", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({
+        ...row,
+        emailVerified: null,
+        username: null,
+        password: null,
+        invitedTo: 300,
+      });
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toMatchObject({
+        emailVerified: false,
+        hasPassword: false,
+        hasUsername: false,
+        invitedTo: 300,
       });
     });
 
@@ -151,7 +175,7 @@ describe("PrismaOidcSignInRepository", () => {
       await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toBeNull();
     });
 
-    it("selects no password and no other field", async () => {
+    it("selects no password hash and no other field", async () => {
       prismaMock.user.findUnique.mockResolvedValue(row);
 
       await repository.findUserByEmail("ada@uni.edu");
@@ -163,8 +187,120 @@ describe("PrismaOidcSignInRepository", () => {
         locked: true,
         role: true,
         emailVerified: true,
+        username: true,
+        invitedTo: true,
+        password: { select: { userId: true } },
         accounts: { where: { provider: { startsWith: "oidc-" } }, select: { id: true }, take: 1 },
       });
+    });
+  });
+
+  describe("findTeamByIdAndMemberUserId (#176, #131 criterion 29)", () => {
+    const team = {
+      id: 300,
+      parentId: 30,
+      isOrganization: false,
+      organizationSettings: null,
+      parent: { id: 30, organizationSettings: { orgAutoAcceptEmail: "uni.edu" } },
+    };
+
+    it("finds the team only when the user has a membership row in it", async () => {
+      prismaMock.team.findFirst.mockResolvedValue(team);
+
+      await expect(repository.findTeamByIdAndMemberUserId(300, 51)).resolves.toEqual(team);
+      expect(prismaMock.team.findFirst.mock.calls[0][0].where).toEqual({
+        id: 300,
+        members: { some: { userId: 51 } },
+      });
+    });
+
+    it("selects only what the membership helper reads", async () => {
+      prismaMock.team.findFirst.mockResolvedValue(team);
+
+      await repository.findTeamByIdAndMemberUserId(300, 51);
+
+      expect(prismaMock.team.findFirst.mock.calls[0][0].select).toEqual({
+        id: true,
+        parentId: true,
+        isOrganization: true,
+        organizationSettings: { select: { orgAutoAcceptEmail: true } },
+        parent: { select: { id: true, organizationSettings: { select: { orgAutoAcceptEmail: true } } } },
+      });
+    });
+
+    it("returns null when no such team has the user", async () => {
+      prismaMock.team.findFirst.mockResolvedValue(null);
+
+      await expect(repository.findTeamByIdAndMemberUserId(300, 51)).resolves.toBeNull();
+    });
+  });
+
+  describe("acceptInviteWithAccount (#176, #131 criterion 29)", () => {
+    const invite = { ...newUser, userId: 51 };
+
+    it("writes only to the user with this id and this email that is still not verified and has no username", async () => {
+      prismaMock.user.update.mockResolvedValue({ id: 51 });
+
+      await expect(repository.acceptInviteWithAccount(invite)).resolves.toBe(true);
+
+      expect(prismaMock.user.update.mock.calls[0][0].where).toEqual({
+        id: 51,
+        email: "ada@uni.edu",
+        emailVerified: null,
+        username: null,
+      });
+    });
+
+    it("sets the verified date, the name and the username, and creates the Account row in the same write", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+      prismaMock.user.update.mockResolvedValue({ id: 51 });
+
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(prismaMock.user.update.mock.calls[0][0].data).toEqual({
+        emailVerified: new Date("2026-12-13T10:00:00.000Z"),
+        name: "Ada Lovelace",
+        username: "ada-lovelace-x1y2z3",
+        accounts: {
+          create: {
+            type: "oauth",
+            provider: "oidc-prov_1",
+            providerAccountId: "sub-123",
+            providerEmail: "ada@uni.edu",
+          },
+        },
+      });
+      expect(prismaMock.account.create).not.toHaveBeenCalled();
+      vi.useRealTimers();
+    });
+
+    it("does not change the email, the password, the role or the identity provider", async () => {
+      prismaMock.user.update.mockResolvedValue({ id: 51 });
+
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(Object.keys(prismaMock.user.update.mock.calls[0][0].data).sort()).toEqual([
+        "accounts",
+        "emailVerified",
+        "name",
+        "username",
+      ]);
+    });
+
+    it.each([
+      ["P2002", "the username or the provider and sub are taken"],
+      ["P2025", "the user is no longer an invited row"],
+    ])("returns false on %s, when %s", async (code) => {
+      prismaMock.user.update.mockRejectedValue(prismaError(code));
+
+      await expect(repository.acceptInviteWithAccount(invite)).resolves.toBe(false);
+    });
+
+    it("passes every other database error on", async () => {
+      prismaMock.user.update.mockRejectedValue(prismaError("P1001"));
+
+      await expect(repository.acceptInviteWithAccount(invite)).rejects.toThrow();
     });
   });
 
