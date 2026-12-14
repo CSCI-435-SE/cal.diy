@@ -220,13 +220,13 @@ describe("PrismaOidcSignInRepository", () => {
     });
   });
 
-  describe("updateEmail (#176, #131 criterion 31)", () => {
+  describe("updateVerifiedEmail (#176, #131 criterion 31)", () => {
     it("sets the email and the verified date of that user, and nothing else", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
       prismaMock.user.update.mockResolvedValue({ id: 7 });
 
-      await expect(repository.updateEmail(7, "ada.king@uni.edu")).resolves.toBe(true);
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).resolves.toBe(true);
 
       expect(prismaMock.user.update).toHaveBeenCalledWith({
         where: { id: 7 },
@@ -239,48 +239,24 @@ describe("PrismaOidcSignInRepository", () => {
     it("returns false when another user already has the email", async () => {
       prismaMock.user.update.mockRejectedValue(prismaError("P2002"));
 
-      await expect(repository.updateEmail(7, "ada.king@uni.edu")).resolves.toBe(false);
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).resolves.toBe(false);
     });
 
     it("passes every other database error on", async () => {
       prismaMock.user.update.mockRejectedValue(prismaError("P1001"));
 
-      await expect(repository.updateEmail(7, "ada.king@uni.edu")).rejects.toThrow();
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).rejects.toThrow();
     });
   });
 
-  describe("saveEmailChangeNotice (#176, #131 criterion 31)", () => {
-    const notice = {
-      providerName: "University SSO",
-      newEmail: "ada.king@uni.edu",
-      date: "2026-12-13T10:00:00.000Z",
-    };
-
-    it("adds the notice to the metadata of the user and keeps the other keys", async () => {
+  describe("findMetadataById (#176, #131 criterion 31)", () => {
+    it("returns the metadata object of that user, and selects nothing else", async () => {
       prismaMock.user.findUnique.mockResolvedValue({ metadata: { sessionTimeout: 30 } });
 
-      await repository.saveEmailChangeNotice(7, notice);
-
+      await expect(repository.findMetadataById(7)).resolves.toEqual({ sessionTimeout: 30 });
       expect(prismaMock.user.findUnique).toHaveBeenCalledWith({
         where: { id: 7 },
         select: { metadata: true },
-      });
-      expect(prismaMock.user.update).toHaveBeenCalledWith({
-        where: { id: 7 },
-        data: { metadata: { sessionTimeout: 30, oidcEmailChangeNotice: notice } },
-        select: { id: true },
-      });
-    });
-
-    it("replaces an older notice", async () => {
-      prismaMock.user.findUnique.mockResolvedValue({
-        metadata: { oidcEmailChangeNotice: { ...notice, newEmail: "old@uni.edu" } },
-      });
-
-      await repository.saveEmailChangeNotice(7, notice);
-
-      expect(prismaMock.user.update.mock.calls[0][0].data).toEqual({
-        metadata: { oidcEmailChangeNotice: notice },
       });
     });
 
@@ -288,30 +264,30 @@ describe("PrismaOidcSignInRepository", () => {
       [null],
       [[]],
       ["text"],
-    ])("starts from empty metadata when the stored value is %j", async (stored) => {
+    ])("returns an empty object when the stored value is %j", async (stored) => {
       prismaMock.user.findUnique.mockResolvedValue({ metadata: stored });
 
-      await repository.saveEmailChangeNotice(7, notice);
-
-      expect(prismaMock.user.update.mock.calls[0][0].data).toEqual({
-        metadata: { oidcEmailChangeNotice: notice },
-      });
+      await expect(repository.findMetadataById(7)).resolves.toEqual({});
     });
 
-    it("writes nothing when the user does not exist", async () => {
+    it("returns null when the user does not exist", async () => {
       prismaMock.user.findUnique.mockResolvedValue(null);
 
-      await repository.saveEmailChangeNotice(7, notice);
-
-      expect(prismaMock.user.update).not.toHaveBeenCalled();
+      await expect(repository.findMetadataById(7)).resolves.toBeNull();
     });
+  });
 
-    it("does not change the email of the user", async () => {
-      prismaMock.user.findUnique.mockResolvedValue({ metadata: {} });
+  describe("updateMetadata (#176, #131 criterion 31)", () => {
+    it("writes the metadata of that user, and no other field", async () => {
+      prismaMock.user.update.mockResolvedValue({ id: 7 });
 
-      await repository.saveEmailChangeNotice(7, notice);
+      await repository.updateMetadata(7, { sessionTimeout: 30 });
 
-      expect(Object.keys(prismaMock.user.update.mock.calls[0][0].data)).toEqual(["metadata"]);
+      expect(prismaMock.user.update).toHaveBeenCalledWith({
+        where: { id: 7 },
+        data: { metadata: { sessionTimeout: 30 } },
+        select: { id: true },
+      });
     });
   });
 

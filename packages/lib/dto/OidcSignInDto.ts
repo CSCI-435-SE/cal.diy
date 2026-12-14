@@ -31,6 +31,11 @@ export interface OidcNewUserDto extends OidcAccountKeyDto {
   username: string;
 }
 
+type JsonValueDto = string | number | boolean | null | JsonValueDto[] | { [key: string]: JsonValueDto };
+
+/** The JSON object in `User.metadata`, as the sign-in flow reads and writes it. */
+export type OidcUserMetadataDto = { [key: string]: JsonValueDto };
+
 /** Stored on the user when the provider sent a new email that Cal.diy cannot use (#131 criterion 31). */
 export interface OidcEmailChangeNoticeDto {
   /** The display name of the provider. */
