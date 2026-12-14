@@ -1,12 +1,12 @@
 import type {
   OidcAccountKeyDto,
   OidcAccountLinkDto,
-  OidcEmailChangeNoticeDto,
   OidcInviteAcceptDto,
   OidcInvitedTeamDto,
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
   OidcNewUserDto,
+  OidcUserMetadataDto,
 } from "@calcom/lib/dto/OidcSignInDto";
 import type { PrismaClient } from "@calcom/prisma";
 import { Prisma } from "@calcom/prisma/client";
@@ -155,13 +155,13 @@ export class PrismaOidcSignInRepository {
   }
 
   /**
-   * Returns false when another user already has the email as primary email.
+   * Sets the email and marks it verified. Returns false when another user already has the email
+   * as primary email.
    */
-  async updateEmail(userId: number, email: string): Promise<boolean> {
+  async updateVerifiedEmail(userId: number, email: string): Promise<boolean> {
     try {
       await this.prismaClient.user.update({
         where: { id: userId },
-        // The provider verified the new address in this login.
         data: { email, emailVerified: new Date() },
         select: { id: true },
       });
@@ -174,19 +174,25 @@ export class PrismaOidcSignInRepository {
     }
   }
 
-  async saveEmailChangeNotice(userId: number, notice: OidcEmailChangeNoticeDto): Promise<void> {
+  /**
+   * Returns null when the user does not exist, and an empty object when the stored value is not a
+   * JSON object.
+   */
+  async findMetadataById(userId: number): Promise<OidcUserMetadataDto | null> {
     const user = await this.prismaClient.user.findUnique({
       where: { id: userId },
       select: { metadata: true },
     });
-    if (!user) return;
-    const metadata =
-      user.metadata !== null && typeof user.metadata === "object" && !Array.isArray(user.metadata)
-        ? user.metadata
-        : {};
+    if (!user) return null;
+    const { metadata } = user;
+    if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return {};
+    return metadata as OidcUserMetadataDto;
+  }
+
+  async updateMetadata(userId: number, metadata: OidcUserMetadataDto): Promise<void> {
     await this.prismaClient.user.update({
       where: { id: userId },
-      data: { metadata: { ...metadata, oidcEmailChangeNotice: { ...notice } } },
+      data: { metadata },
       select: { id: true },
     });
   }
