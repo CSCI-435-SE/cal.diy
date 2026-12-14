@@ -35,3 +35,5 @@ export interface OidcProviderCreateDto {
 }
 
 export type OidcProviderUpdateDto = Partial<Omit<OidcProviderCreateDto, "enabled">>;
+
+export type OidcEncryptionKeyStatusDto = "ok" | "missing" | "invalid_length";
