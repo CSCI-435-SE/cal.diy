@@ -36,6 +36,10 @@ describe("identityProviders", () => {
       expect(getIdentityProvider("unknown-provider")).toBeNull();
     });
 
+    it("returns null for a dynamic OIDC provider id", () => {
+      expect(getIdentityProvider("oidc-clx123abc")).toBeNull();
+    });
+
     it("returns null for empty string", () => {
       expect(getIdentityProvider("")).toBeNull();
     });
