@@ -1,10 +1,13 @@
 import process from "node:process";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
-import type { PrismaOidcProviderRepository } from "@calcom/features/auth/oidc/repositories/PrismaOidcProviderRepository";
 import type { PrismaOidcSignInRepository } from "@calcom/features/auth/oidc/repositories/PrismaOidcSignInRepository";
 import type { IFeatureRepository } from "@calcom/features/flags/repositories/PrismaFeatureRepository";
 import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
-import type { OidcLinkedUserDto } from "@calcom/lib/dto/OidcSignInDto";
+import type {
+  OidcAccountKeyDto,
+  OidcLinkCandidateDto,
+  OidcLinkedUserDto,
+} from "@calcom/lib/dto/OidcSignInDto";
 import logger from "@calcom/lib/logger";
 import { randomString } from "@calcom/lib/random";
 import slugify from "@calcom/lib/slugify";
@@ -13,6 +16,7 @@ const log = logger.getSubLogger({ prefix: ["auth", "oidc", "OidcSignInService"] 
 
 const DISABLE_SIGNUP_FEATURE = "disable-signup";
 const USERNAME_SUFFIX_LENGTH = 6;
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 
 function readText(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -20,19 +24,60 @@ function readText(value: unknown): string | null {
   return text.length > 0 ? text : null;
 }
 
-function readEmail(
-  claims: Record<string, unknown>
-): { email: string; localPart: string; domain: string } | null {
-  const email = readText(claims.email)?.toLowerCase();
-  if (!email) return null;
+interface OidcEmailAddress {
+  email: string;
+  localPart: string;
+  domain: string;
+  /** False when the claim, before it was lower-cased, had a character outside printable ASCII. */
+  isAscii: boolean;
+}
+
+function readEmail(claims: Record<string, unknown>): OidcEmailAddress | null {
+  const claim = readText(claims.email);
+  if (!claim) return null;
+  const email = claim.toLowerCase();
   const at = email.lastIndexOf("@");
   if (at < 1 || at === email.length - 1) return null;
-  return { email, localPart: email.slice(0, at), domain: email.slice(at + 1) };
+  return {
+    email,
+    localPart: email.slice(0, at),
+    domain: email.slice(at + 1),
+    isAscii: PRINTABLE_ASCII.test(claim),
+  };
 }
 
 function isDomainAllowed(provider: OidcProviderPublicDto, domain: string): boolean {
   if (provider.allowedDomains.length === 0) return true;
   return provider.allowedDomains.some((allowed) => allowed.trim().toLowerCase() === domain);
+}
+
+// The column for the owned domains waits for a yes on the schema change (#176). Until it exists the
+// repository sends no list, and a provider with no list links nobody.
+type OidcSignInProvider = OidcProviderPublicDto & { ownedDomains?: string[] };
+
+/**
+ * The auto-link rule (#131 criterion 27a, ADR-004). The caller has already checked that the
+ * provider verified the email.
+ */
+function canAutoLink(
+  provider: OidcSignInProvider,
+  address: OidcEmailAddress,
+  candidate: OidcLinkCandidateDto
+): boolean {
+  // Lower-casing maps some non-ASCII letters to ASCII ones (the Kelvin sign becomes "k"), so a
+  // claim with such a letter could equal the stored email of another person.
+  if (!address.isAscii) return false;
+  const ownedDomains = provider.ownedDomains ?? [];
+  if (!ownedDomains.some((owned) => owned.trim().toLowerCase() === address.domain)) return false;
+  // Only the plain role links, so that a role added later does not link by default.
+  if (candidate.role !== "USER") return false;
+  // A user that already has an OIDC login does not get a second one by email. At the same provider
+  // it would give the account to a person who received a reused address. At another provider it
+  // would link to an account whose email only that provider vouched for.
+  if (candidate.hasOidcAccount) return false;
+  // An account whose own email was never verified can belong to a person who registered with the
+  // address of somebody else and still knows the password (#176, question 5).
+  return candidate.emailVerified;
 }
 
 export type OidcSignInError =
@@ -57,10 +102,15 @@ export interface OidcSignInInput {
 }
 
 export interface IOidcSignInServiceDeps {
-  providerRepository: Pick<PrismaOidcProviderRepository, "findEnabled">;
+  providerRepository: { findEnabled(): Promise<OidcSignInProvider[]> };
   signInRepository: Pick<
     PrismaOidcSignInRepository,
-    "findUserByAccount" | "findUserIdByEmailIncludeSecondaryEmails" | "createUserWithAccount"
+    | "findUserByAccount"
+    | "findUserIdByEmailIncludeSecondaryEmails"
+    | "findUserByEmail"
+    | "findUserIdBySecondaryEmail"
+    | "createAccount"
+    | "createUserWithAccount"
   >;
   featureRepository: Pick<IFeatureRepository, "checkIfFeatureIsEnabledGlobally">;
 }
@@ -69,8 +119,9 @@ export class OidcSignInService {
   constructor(private readonly deps: IOidcSignInServiceDeps) {}
 
   /**
-   * Decides one OIDC login. It never links a login to an existing user by email: the only way to
-   * an existing user is the Account row for this provider and this sub (#131 criterion 28).
+   * Decides one OIDC login. A returning user is found only by the Account row for this provider
+   * and this sub (#131 criterion 28). An email decides who a login is in one place only: the
+   * auto-link of a first login (criterion 27a).
    */
   async signIn({ provider, providerAccountId, claims }: OidcSignInInput): Promise<OidcSignInResult> {
     const providers = await this.deps.providerRepository.findEnabled();
@@ -91,7 +142,9 @@ export class OidcSignInService {
     const existingUserId = await this.deps.signInRepository.findUserIdByEmailIncludeSecondaryEmails(
       address.email
     );
-    if (existingUserId !== null) return this.reject("oidc-account-exists", provider);
+    if (existingUserId !== null) {
+      return this.linkExistingUser(oidcProvider, { provider, providerAccountId }, address);
+    }
 
     if (await this.isSignupDisabledSiteWide()) return this.reject("oidc-signup-not-allowed", provider);
     if (!oidcProvider.allowSignup || !isDomainAllowed(oidcProvider, address.domain)) {
@@ -110,6 +163,47 @@ export class OidcSignInService {
     if (!newUser) return this.reject("oidc-account-exists", provider);
 
     return { allowed: true, user: newUser, isNewUser: true };
+  }
+
+  private async linkExistingUser(
+    oidcProvider: OidcSignInProvider,
+    accountKey: OidcAccountKeyDto,
+    address: OidcEmailAddress
+  ): Promise<OidcSignInResult> {
+    const { provider } = accountKey;
+    // Only the primary email can link. A secondary email can be an address that its user never proved.
+    const candidate = await this.deps.signInRepository.findUserByEmail(address.email);
+    if (!candidate || !canAutoLink(oidcProvider, address, candidate)) {
+      return this.reject("oidc-account-exists", provider);
+    }
+    // A secondary email row with the address means that the email does not name one user.
+    const secondaryEmailUserId = await this.deps.signInRepository.findUserIdBySecondaryEmail(address.email);
+    if (secondaryEmailUserId !== null) return this.reject("oidc-account-exists", provider);
+    // After the link conditions, so that only a login that could link learns the lock state.
+    if (candidate.locked) return this.reject("user-account-locked", provider);
+
+    const created = await this.deps.signInRepository.createAccount({
+      ...accountKey,
+      userId: candidate.id,
+      email: address.email,
+    });
+    if (!created) {
+      // Another request wrote this sub first. It is the same login twice only if the row is this user's.
+      const winner = await this.deps.signInRepository.findUserByAccount(accountKey);
+      if (winner?.id !== candidate.id) return this.reject("oidc-account-exists", provider);
+    }
+
+    log.info("OIDC login linked to an existing user", { provider, userId: candidate.id });
+    return {
+      allowed: true,
+      user: {
+        id: candidate.id,
+        email: candidate.email,
+        twoFactorEnabled: candidate.twoFactorEnabled,
+        locked: candidate.locked,
+      },
+      isNewUser: false,
+    };
   }
 
   private async isSignupDisabledSiteWide(): Promise<boolean> {
