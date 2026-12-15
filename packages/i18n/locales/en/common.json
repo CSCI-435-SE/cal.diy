@@ -4879,5 +4879,6 @@
   "this_occurrence": "This occurrence",
   "this_and_all_following": "This and all following ({{count}} occurrences)",
   "series_reschedule_conflict_error": "The new time isn't available on these dates: {{dates}}. Nothing was changed. Please pick another time.",
+  "oidc_email_change_notice": "Your email at {{providerName}} changed to {{newEmail}}, but {{appName}} cannot use it. Your {{appName}} email stays {{currentEmail}}.",
   "ADD_NEW_STRINGS_ABOVE_THIS_LINE_TO_PREVENT_MERGE_CONFLICTS": "↑↑↑↑↑↑↑↑↑↑↑↑↑ Add your new strings above here ↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑"
 }

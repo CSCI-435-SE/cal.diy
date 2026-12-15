@@ -8,6 +8,9 @@ import {
   InvalidAppCredentialBanners,
   type InvalidAppCredentialBannersProps,
 } from "@calcom/web/modules/users/components/InvalidAppCredentialsBanner";
+import OidcEmailChangeBanner, {
+  type OidcEmailChangeBannerProps,
+} from "@calcom/web/modules/users/components/OidcEmailChangeBanner";
 import VerifyEmailBanner, {
   type VerifyEmailBannerProps,
 } from "@calcom/web/modules/users/components/VerifyEmailBanner";
@@ -17,6 +20,7 @@ type BannerTypeProps = {
   adminPasswordBanner: AdminPasswordBannerProps;
   calendarCredentialBanner: CalendarCredentialBannerProps;
   invalidAppCredentialBanners: InvalidAppCredentialBannersProps;
+  oidcEmailChangeBanner: OidcEmailChangeBannerProps;
 };
 
 type BannerType = keyof BannerTypeProps;
@@ -34,6 +38,7 @@ export const BannerComponent: BannerComponent = {
   invalidAppCredentialBanners: (props: InvalidAppCredentialBannersProps) => (
     <InvalidAppCredentialBanners {...props} />
   ),
+  oidcEmailChangeBanner: (props: OidcEmailChangeBannerProps) => <OidcEmailChangeBanner {...props} />,
 };
 
 interface BannerContainerProps {
@@ -54,6 +59,9 @@ export const BannerContainer: React.FC<BannerContainerProps> = ({ banners }) => 
           const Banner = BannerComponent[key];
           return <Banner data={banners[key]} key={key} />;
         } else if (key === "invalidAppCredentialBanners") {
+          const Banner = BannerComponent[key];
+          return <Banner data={banners[key]} key={key} />;
+        } else if (key === "oidcEmailChangeBanner") {
           const Banner = BannerComponent[key];
           return <Banner data={banners[key]} key={key} />;
         }

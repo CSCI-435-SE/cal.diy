@@ -1,3 +1,4 @@
+import { getOidcEmailChangeNoticeService } from "@calcom/features/auth/oidc/di/OidcEmailChangeNoticeService.container";
 import {
   getCalendarCredentials,
   getConnectedCalendars,
@@ -39,23 +40,29 @@ const _checkInvalidGoogleCalendarCredentials = async ({ ctx }: Props) => {
   return connectedCalendars.some((calendar) => !!calendar.error);
 };
 
+// async, so that a failure to build the service rejects this one banner and not the whole query
+const findOidcEmailChangeNotice = async (userId: number) => getOidcEmailChangeNoticeService().find(userId);
+
 export const getUserTopBannersHandler = async ({ ctx }: Props) => {
   const upgradeableTeamMememberships = getUpgradeableHandler({ userId: ctx.user.id });
   const upgradeableOrgMememberships = checkIfOrgNeedsUpgradeHandler({ ctx });
   const shouldEmailVerify = shouldVerifyEmailHandler({ ctx });
   // const isInvalidCalendarCredential = checkInvalidGoogleCalendarCredentials({ ctx });
   const appsWithInavlidCredentials = checkInvalidAppCredentials({ ctx });
+  const oidcEmailChangeNotice = findOidcEmailChangeNotice(ctx.user.id);
 
   const [
     teamUpgradeBanner,
     orgUpgradeBanner,
     verifyEmailBanner,
     invalidAppCredentialBanners,
+    oidcEmailChangeBanner,
   ] = await Promise.allSettled([
     upgradeableTeamMememberships,
     upgradeableOrgMememberships,
     shouldEmailVerify,
     appsWithInavlidCredentials,
+    oidcEmailChangeNotice,
   ]);
 
   return {
@@ -66,5 +73,13 @@ export const getUserTopBannersHandler = async ({ ctx }: Props) => {
     invalidAppCredentialBanners:
       invalidAppCredentialBanners.status === "fulfilled" ? invalidAppCredentialBanners.value : [],
     dueInvoiceBanner: null,
+    oidcEmailChangeBanner:
+      oidcEmailChangeBanner.status === "fulfilled" && oidcEmailChangeBanner.value
+        ? {
+            providerName: oidcEmailChangeBanner.value.providerName,
+            newEmail: oidcEmailChangeBanner.value.newEmail,
+            currentEmail: ctx.user.email,
+          }
+        : null,
   };
 };

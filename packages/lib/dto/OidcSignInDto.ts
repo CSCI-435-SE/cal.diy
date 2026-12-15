@@ -43,4 +43,6 @@ export interface OidcEmailChangeNoticeDto {
   newEmail: string;
   /** ISO 8601. */
   date: string;
+  /** The user closed the notice. It stays stored, so a later login with the same new email does not show it again. */
+  dismissed?: boolean;
 }

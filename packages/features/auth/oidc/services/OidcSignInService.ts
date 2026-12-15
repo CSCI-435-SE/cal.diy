@@ -1,4 +1,5 @@
 import process from "node:process";
+import { OIDC_EMAIL_CHANGE_NOTICE_KEY as EMAIL_CHANGE_NOTICE_KEY } from "@calcom/features/auth/oidc/lib/oidcEmailChangeNotice";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import type { PrismaOidcSignInRepository } from "@calcom/features/auth/oidc/repositories/PrismaOidcSignInRepository";
 import type { IFeatureRepository } from "@calcom/features/flags/repositories/PrismaFeatureRepository";
@@ -19,7 +20,6 @@ const log = logger.getSubLogger({ prefix: ["auth", "oidc", "OidcSignInService"] 
 const DISABLE_SIGNUP_FEATURE = "disable-signup";
 const USERNAME_SUFFIX_LENGTH = 6;
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
-const EMAIL_CHANGE_NOTICE_KEY = "oidcEmailChangeNotice";
 const MAX_NOTICE_EMAIL_LENGTH = 254;
 
 function readText(value: unknown): string | null {

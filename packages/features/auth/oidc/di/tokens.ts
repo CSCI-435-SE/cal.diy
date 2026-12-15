@@ -5,4 +5,6 @@ export const OIDC_DI_TOKENS = {
   OIDC_SIGN_IN_REPOSITORY_MODULE: Symbol("OidcSignInRepositoryModule"),
   OIDC_SIGN_IN_SERVICE: Symbol("OidcSignInService"),
   OIDC_SIGN_IN_SERVICE_MODULE: Symbol("OidcSignInServiceModule"),
+  OIDC_EMAIL_CHANGE_NOTICE_SERVICE: Symbol("OidcEmailChangeNoticeService"),
+  OIDC_EMAIL_CHANGE_NOTICE_SERVICE_MODULE: Symbol("OidcEmailChangeNoticeServiceModule"),
 };

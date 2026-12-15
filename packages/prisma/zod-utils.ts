@@ -419,6 +419,7 @@ export const userMetadata = z
         providerName: z.string(),
         newEmail: z.string(),
         date: z.string(),
+        dismissed: z.boolean().optional(),
       })
       .optional(),
     migratedToOrgFrom: z
