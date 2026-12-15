@@ -14,7 +14,7 @@ const KEYCLOAK_PROVIDER = {
   allowedDomains: [],
 };
 
-export const KEYCLOAK_USERS = {
+const KEYCLOAK_USERS = {
   verified: {
     sub: "00000000-0000-4000-8000-000000000001",
     email: "verified@example.com",
@@ -44,21 +44,6 @@ async function runStep<T>(step: string, run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * False only when there is no answer. A Keycloak that answers with an error is a broken setup, which
- * has to fail the tests instead of skipping them.
- */
-export async function isKeycloakReachable(): Promise<boolean> {
-  try {
-    await fetch(`${KEYCLOAK_PROVIDER.issuer}/.well-known/openid-configuration`, {
-      signal: AbortSignal.timeout(REACHABILITY_TIMEOUT_MS),
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function deleteKeycloakUsers(): Promise<void> {
   const { verified, unverified, noemail } = KEYCLOAK_USERS;
   await prisma.account.deleteMany({
@@ -75,6 +60,23 @@ async function deleteKeycloakUsers(): Promise<void> {
       ],
     },
   });
+}
+
+export { KEYCLOAK_USERS };
+
+/**
+ * False only when there is no answer. A Keycloak that answers with an error is a broken setup, which
+ * has to fail the tests instead of skipping them.
+ */
+export async function isKeycloakReachable(): Promise<boolean> {
+  try {
+    await fetch(`${KEYCLOAK_PROVIDER.issuer}/.well-known/openid-configuration`, {
+      signal: AbortSignal.timeout(REACHABILITY_TIMEOUT_MS),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Also removes what an earlier run left behind, so it matches on fixed values and not on a provider id. */
