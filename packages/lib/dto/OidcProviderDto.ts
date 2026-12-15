@@ -12,6 +12,7 @@ export interface OidcProviderPublicDto {
 /** What the admin list shows. It has no secret. */
 export interface OidcProviderDto extends OidcProviderPublicDto {
   enabled: boolean;
+  position: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -35,3 +36,10 @@ export interface OidcProviderCreateDto {
 }
 
 export type OidcProviderUpdateDto = Partial<Omit<OidcProviderCreateDto, "enabled">>;
+
+export type OidcEncryptionKeyStatusDto = "ok" | "missing" | "invalid_length";
+
+export type OidcProviderGuardedDeleteResultDto =
+  | { deleted: true }
+  | { deleted: false; reason: "enabled" }
+  | { deleted: false; reason: "linked_users"; linkedUserCount: number };

@@ -1,3 +1,4 @@
+import { OIDC_PROVIDER_ERROR_KEYS as KEYS } from "@calcom/features/auth/oidc/lib/oidcProviderErrorKeys";
 import { ErrorCode } from "@calcom/lib/errorCodes";
 import { ErrorWithCode } from "@calcom/lib/errors";
 import type { PrismaClient } from "@calcom/prisma";
@@ -8,9 +9,12 @@ import { getOidcAccountProviderId, PrismaOidcProviderRepository } from "./Prisma
 const CIPHERTEXT = "iv:ciphertext-of-the-client-secret";
 
 const tx = {
-  oidcProvider: { findUnique: vi.fn(), delete: vi.fn() },
-  account: { deleteMany: vi.fn() },
+  $queryRaw: vi.fn(),
+  oidcProvider: { findUnique: vi.fn(), update: vi.fn(), delete: vi.fn(), deleteMany: vi.fn() },
+  account: { deleteMany: vi.fn(), findMany: vi.fn() },
 };
+
+const ADMIN_ID = 42;
 
 const prismaMock = {
   oidcProvider: {
@@ -38,6 +42,7 @@ const adminRow = {
   allowSignup: false,
   allowedDomains: [],
   enabled: false,
+  position: 0,
   createdAt: new Date("2026-11-19T00:00:00Z"),
   updatedAt: new Date("2026-11-19T00:00:00Z"),
 };
@@ -88,7 +93,7 @@ describe("PrismaOidcProviderRepository", () => {
       expect(result).toEqual([adminRow]);
     });
 
-    it("selects the public fields plus enabled, createdAt and updatedAt, and never the secret", async () => {
+    it("selects the public fields plus enabled, position, createdAt and updatedAt, and never the secret", async () => {
       prismaMock.oidcProvider.findMany.mockResolvedValue([]);
 
       await repository.list();
@@ -104,11 +109,32 @@ describe("PrismaOidcProviderRepository", () => {
           "enabled",
           "id",
           "issuer",
+          "position",
           "scopes",
           "updatedAt",
         ].sort()
       );
       expect(select).not.toHaveProperty("clientSecretEncrypted");
+    });
+  });
+
+  describe("findById (#152)", () => {
+    it("returns the admin fields for a known id, without the secret", async () => {
+      prismaMock.oidcProvider.findUnique.mockResolvedValue(adminRow);
+
+      const result = await repository.findById("prov_1");
+
+      const args = prismaMock.oidcProvider.findUnique.mock.calls[0][0];
+      expect(args.where).toEqual({ id: "prov_1" });
+      expect(args.select).not.toHaveProperty("clientSecretEncrypted");
+      expect(args.select.position).toBe(true);
+      expect(result).toEqual(adminRow);
+    });
+
+    it("returns null for an unknown id", async () => {
+      prismaMock.oidcProvider.findUnique.mockResolvedValue(null);
+
+      await expect(repository.findById("missing")).resolves.toBeNull();
     });
   });
 
@@ -153,7 +179,7 @@ describe("PrismaOidcProviderRepository", () => {
       expect(result).toEqual(adminRow);
     });
 
-    it("turns a duplicate issuer and client ID into an error that names the issuer and not the secret", async () => {
+    it("turns a duplicate issuer and client ID into the duplicate key, with nothing from the Prisma error", async () => {
       // Prisma prints the failed write in its message, so the raw error holds the ciphertext.
       prismaMock.oidcProvider.create.mockRejectedValue(
         prismaError("P2002", `Unique constraint failed. data: { clientSecretEncrypted: "${CIPHERTEXT}" }`)
@@ -163,8 +189,7 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain("https://idp.example.com/realms/cal");
-      expect((error as ErrorWithCode).message).not.toContain(CIPHERTEXT);
+      expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
     });
 
     it("passes an error that is not a unique-constraint error through unchanged", async () => {
@@ -198,7 +223,7 @@ describe("PrismaOidcProviderRepository", () => {
       });
     });
 
-    it("turns a duplicate issuer and client ID into a BadRequest error", async () => {
+    it("turns a duplicate issuer and client ID into a BadRequest with the duplicate key", async () => {
       prismaMock.oidcProvider.update.mockRejectedValue(prismaError("P2002", "Unique constraint failed"));
 
       const error = await repository
@@ -206,7 +231,7 @@ describe("PrismaOidcProviderRepository", () => {
         .catch((e: unknown) => e);
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
-      expect((error as ErrorWithCode).message).toContain("https://other.example.com");
+      expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
     });
 
     it("turns an unknown id into a NotFound error", async () => {
@@ -216,18 +241,19 @@ describe("PrismaOidcProviderRepository", () => {
 
       expect(error).toBeInstanceOf(ErrorWithCode);
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
     });
   });
 
-  describe("setEnabled (criterion 8)", () => {
-    it.each([true, false])("writes only enabled = %s", async (enabled) => {
+  describe("setEnabled (criterion 8, #152)", () => {
+    it.each([true, false])("writes only enabled = %s and the admin who changed it", async (enabled) => {
       prismaMock.oidcProvider.update.mockResolvedValue({ ...adminRow, enabled });
 
-      const result = await repository.setEnabled("prov_1", enabled);
+      const result = await repository.setEnabled("prov_1", enabled, ADMIN_ID);
 
       const args = prismaMock.oidcProvider.update.mock.calls[0][0];
       expect(args.where).toEqual({ id: "prov_1" });
-      expect(args.data).toEqual({ enabled });
+      expect(args.data).toEqual({ enabled, updatedById: ADMIN_ID });
       expect(args.select).not.toHaveProperty("clientSecretEncrypted");
       expect(result.enabled).toBe(enabled);
     });
@@ -235,9 +261,150 @@ describe("PrismaOidcProviderRepository", () => {
     it("turns an unknown id into a NotFound error", async () => {
       prismaMock.oidcProvider.update.mockRejectedValue(prismaError("P2025", "Record to update not found"));
 
-      const error = await repository.setEnabled("missing", true).catch((e: unknown) => e);
+      const error = await repository.setEnabled("missing", true, ADMIN_ID).catch((e: unknown) => e);
 
       expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
+    });
+  });
+
+  describe("guarded writes (#152 issuer guard)", () => {
+    const NEW_ISSUER = "https://other.example.com/realms/cal";
+
+    function givenCurrentState(state: { enabled: boolean; issuer: string } | null) {
+      tx.$queryRaw.mockResolvedValue([]);
+      tx.oidcProvider.findUnique.mockResolvedValue(state);
+      tx.oidcProvider.update.mockImplementation(async ({ data }) => ({ ...adminRow, ...data }));
+    }
+
+    function expectRowLockedBeforeRead(id: string) {
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+      const [sqlParts, ...values] = tx.$queryRaw.mock.calls[0];
+      expect(sqlParts.join("?")).toBe('SELECT id FROM "OidcProvider" WHERE id = ? FOR UPDATE');
+      expect(values).toEqual([id]);
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.oidcProvider.findUnique.mock.invocationCallOrder[0]
+      );
+      expect(tx.oidcProvider.findUnique).toHaveBeenCalledWith({
+        where: { id },
+        select: { enabled: true, issuer: true },
+      });
+    }
+
+    describe("updateIfUnchanged", () => {
+      const expected = { enabled: false, issuer: adminRow.issuer };
+      const changes = { issuer: NEW_ISSUER, updatedById: ADMIN_ID };
+
+      it("locks the row, re-reads it in the same transaction, and updates when nothing changed", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+
+        const result = await repository.updateIfUnchanged("prov_1", expected, changes);
+
+        expectRowLockedBeforeRead("prov_1");
+        const args = tx.oidcProvider.update.mock.calls[0][0];
+        expect(args.where).toEqual({ id: "prov_1" });
+        expect(args.data).toEqual(changes);
+        expect(args.select).not.toHaveProperty("clientSecretEncrypted");
+        expect(args.select.position).toBe(true);
+        expect(result?.issuer).toBe(NEW_ISSUER);
+        expect(prismaMock.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("returns null and writes nothing when another admin enabled the provider in the meantime", async () => {
+        givenCurrentState({ enabled: true, issuer: adminRow.issuer });
+
+        await expect(repository.updateIfUnchanged("prov_1", expected, changes)).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("returns null and writes nothing when another admin changed the issuer in the meantime", async () => {
+        givenCurrentState({ enabled: false, issuer: "https://changed.example.com" });
+
+        await expect(repository.updateIfUnchanged("prov_1", expected, changes)).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("throws NotFound and writes nothing for an unknown id", async () => {
+        givenCurrentState(null);
+
+        const error = await repository
+          .updateIfUnchanged("missing", expected, changes)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(ErrorWithCode);
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+        expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("turns a duplicate issuer and client ID into a BadRequest with the duplicate key, with nothing from the Prisma error", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+        tx.oidcProvider.update.mockRejectedValue(
+          prismaError("P2002", `Unique constraint failed. data: { clientSecretEncrypted: "${CIPHERTEXT}" }`)
+        );
+
+        const error = await repository
+          .updateIfUnchanged("prov_1", expected, { ...changes, clientSecretEncrypted: CIPHERTEXT })
+          .catch((e: unknown) => e);
+
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+        expect((error as ErrorWithCode).message).toBe(KEYS.duplicateIssuerAndClientId);
+      });
+    });
+
+    describe("setEnabledIfIssuerUnchanged", () => {
+      it("locks the row and enables the provider when the issuer is still the checked one", async () => {
+        givenCurrentState({ enabled: false, issuer: adminRow.issuer });
+
+        const result = await repository.setEnabledIfIssuerUnchanged(
+          "prov_1",
+          adminRow.issuer,
+          true,
+          ADMIN_ID
+        );
+
+        expectRowLockedBeforeRead("prov_1");
+        expect(tx.oidcProvider.update.mock.calls[0][0].data).toEqual({
+          enabled: true,
+          updatedById: ADMIN_ID,
+        });
+        expect(result?.enabled).toBe(true);
+      });
+
+      it("returns null and does not enable when the issuer changed after it was checked", async () => {
+        givenCurrentState({ enabled: false, issuer: NEW_ISSUER });
+
+        await expect(
+          repository.setEnabledIfIssuerUnchanged("prov_1", adminRow.issuer, true, ADMIN_ID)
+        ).resolves.toBeNull();
+        expect(tx.oidcProvider.update).not.toHaveBeenCalled();
+      });
+
+      it("does not compare the enabled state, so enabling an already enabled provider still succeeds", async () => {
+        givenCurrentState({ enabled: true, issuer: adminRow.issuer });
+
+        const result = await repository.setEnabledIfIssuerUnchanged(
+          "prov_1",
+          adminRow.issuer,
+          true,
+          ADMIN_ID
+        );
+
+        expect(result?.enabled).toBe(true);
+      });
+
+      it("throws NotFound for an unknown id", async () => {
+        givenCurrentState(null);
+
+        const error = await repository
+          .setEnabledIfIssuerUnchanged("missing", adminRow.issuer, true, ADMIN_ID)
+          .catch((e: unknown) => e);
+
+        expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+
+        expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
+      });
     });
   });
 
@@ -258,6 +425,85 @@ describe("PrismaOidcProviderRepository", () => {
       prismaMock.account.findMany.mockResolvedValue([]);
 
       await expect(repository.countLinkedAccounts("prov_1")).resolves.toBe(0);
+    });
+  });
+
+  describe("deleteIfDisabledAndUnlinked (#152)", () => {
+    function givenProvider(provider: { enabled: boolean } | null, linkedUserIds: number[] = []) {
+      tx.oidcProvider.findUnique.mockResolvedValue(provider);
+      tx.account.findMany.mockResolvedValue(linkedUserIds.map((userId) => ({ userId })));
+      tx.oidcProvider.deleteMany.mockResolvedValue({ count: 1 });
+    }
+
+    it("deletes a disabled provider with no linked user inside one transaction", async () => {
+      givenProvider({ enabled: false });
+
+      const result = await repository.deleteIfDisabledAndUnlinked("prov_1");
+
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+      expect(tx.account.findMany).toHaveBeenCalledWith({
+        where: { provider: "oidc-prov_1" },
+        distinct: ["userId"],
+        select: { userId: true },
+      });
+      expect(tx.oidcProvider.deleteMany).toHaveBeenCalledWith({ where: { id: "prov_1", enabled: false } });
+      expect(tx.account.deleteMany).not.toHaveBeenCalled();
+      expect(result).toEqual({ deleted: true });
+    });
+
+    it("throws NotFound and deletes nothing for an unknown id", async () => {
+      givenProvider(null);
+
+      const error = await repository.deleteIfDisabledAndUnlinked("missing").catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ErrorWithCode);
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.NotFound);
+      expect((error as ErrorWithCode).message).toBe(KEYS.notFound);
+      expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("keeps an enabled provider and says so, without counting users", async () => {
+      givenProvider({ enabled: true });
+
+      const result = await repository.deleteIfDisabledAndUnlinked("prov_1");
+
+      expect(result).toEqual({ deleted: false, reason: "enabled" });
+      expect(tx.oidcProvider.findUnique).toHaveBeenCalledWith({
+        where: { id: "prov_1" },
+        select: { enabled: true },
+      });
+      expect(tx.account.findMany).not.toHaveBeenCalled();
+      expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("keeps a provider with linked users and reports how many distinct users are linked", async () => {
+      givenProvider({ enabled: false }, [7, 9]);
+
+      const result = await repository.deleteIfDisabledAndUnlinked("prov_1");
+
+      expect(result).toEqual({ deleted: false, reason: "linked_users", linkedUserCount: 2 });
+      expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
+      expect(tx.account.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("throws BadRequest when the provider was enabled or removed between the read and the delete", async () => {
+      givenProvider({ enabled: false });
+      tx.oidcProvider.deleteMany.mockResolvedValue({ count: 0 });
+
+      const error = await repository.deleteIfDisabledAndUnlinked("prov_1").catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ErrorWithCode);
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.BadRequest);
+      expect((error as ErrorWithCode).message).toBe(KEYS.changedConcurrently);
+    });
+
+    it("rejects the transaction and deletes nothing when counting the linked users fails", async () => {
+      givenProvider({ enabled: false });
+      const failure = new Error("account query failed");
+      tx.account.findMany.mockRejectedValue(failure);
+
+      await expect(repository.deleteIfDisabledAndUnlinked("prov_1")).rejects.toBe(failure);
+      expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
     });
   });
 
