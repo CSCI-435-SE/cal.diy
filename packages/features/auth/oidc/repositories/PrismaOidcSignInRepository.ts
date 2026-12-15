@@ -4,6 +4,7 @@ import type {
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
   OidcNewUserDto,
+  OidcUserMetadataDto,
 } from "@calcom/lib/dto/OidcSignInDto";
 import type { PrismaClient } from "@calcom/prisma";
 import { Prisma } from "@calcom/prisma/client";
@@ -74,6 +75,65 @@ export class PrismaOidcSignInRepository {
       select: { userId: true },
     });
     return secondaryEmail?.userId ?? null;
+  }
+
+  // The unique keys on the two email columns compare case, so a row saved with capital letters is
+  // found only here. Prisma can read "_" and "%" in the value as wildcards. That can only find a
+  // row too many, and a caller treats a found row as "the email is taken".
+  async findUserIdByEmailIgnoreCaseIncludeSecondaryEmails(email: string): Promise<number | null> {
+    const user = await this.prismaClient.user.findFirst({
+      where: {
+        OR: [
+          { email: { equals: email, mode: "insensitive" } },
+          { secondaryEmails: { some: { email: { equals: email, mode: "insensitive" } } } },
+        ],
+      },
+      select: { id: true },
+    });
+    return user?.id ?? null;
+  }
+
+  /**
+   * Sets the email and marks it verified. Returns false when another user already has the email
+   * as primary email.
+   */
+  async updateVerifiedEmail(userId: number, email: string): Promise<boolean> {
+    try {
+      await this.prismaClient.user.update({
+        where: { id: userId },
+        data: { email, emailVerified: new Date() },
+        select: { id: true },
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Returns null when the user does not exist, and an empty object when the stored value is not a
+   * JSON object.
+   */
+  async findMetadataById(userId: number): Promise<OidcUserMetadataDto | null> {
+    const user = await this.prismaClient.user.findUnique({
+      where: { id: userId },
+      select: { metadata: true },
+    });
+    if (!user) return null;
+    const { metadata } = user;
+    if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return {};
+    return metadata as OidcUserMetadataDto;
+  }
+
+  async updateMetadata(userId: number, metadata: OidcUserMetadataDto): Promise<void> {
+    await this.prismaClient.user.update({
+      where: { id: userId },
+      data: { metadata },
+      select: { id: true },
+    });
   }
 
   /**

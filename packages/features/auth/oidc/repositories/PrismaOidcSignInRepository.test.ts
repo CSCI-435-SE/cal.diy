@@ -5,7 +5,7 @@ import { PrismaOidcSignInRepository } from "./PrismaOidcSignInRepository";
 
 const prismaMock = {
   account: { findUnique: vi.fn(), create: vi.fn() },
-  user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
+  user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   secondaryEmail: { findUnique: vi.fn() },
 };
 
@@ -183,6 +183,111 @@ describe("PrismaOidcSignInRepository", () => {
       prismaMock.secondaryEmail.findUnique.mockResolvedValue(null);
 
       await expect(repository.findUserIdBySecondaryEmail("ada@uni.edu")).resolves.toBeNull();
+    });
+  });
+
+  describe("findUserIdByEmailIgnoreCaseIncludeSecondaryEmails (#176, #131 criterion 31)", () => {
+    it("matches the primary email or a secondary email, without regard to case", async () => {
+      prismaMock.user.findFirst.mockResolvedValue(null);
+
+      await repository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails("ada@uni.edu");
+
+      expect(prismaMock.user.findFirst).toHaveBeenCalledWith({
+        where: {
+          OR: [
+            { email: { equals: "ada@uni.edu", mode: "insensitive" } },
+            { secondaryEmails: { some: { email: { equals: "ada@uni.edu", mode: "insensitive" } } } },
+          ],
+        },
+        select: { id: true },
+      });
+    });
+
+    it("returns the id of the user that holds the email", async () => {
+      prismaMock.user.findFirst.mockResolvedValue({ id: 42 });
+
+      await expect(repository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails("ada@uni.edu")).resolves.toBe(
+        42
+      );
+    });
+
+    it("returns null when no user holds the email", async () => {
+      prismaMock.user.findFirst.mockResolvedValue(null);
+
+      await expect(
+        repository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails("ada@uni.edu")
+      ).resolves.toBeNull();
+    });
+  });
+
+  describe("updateVerifiedEmail (#176, #131 criterion 31)", () => {
+    it("sets the email and the verified date of that user, and nothing else", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+      prismaMock.user.update.mockResolvedValue({ id: 7 });
+
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).resolves.toBe(true);
+
+      expect(prismaMock.user.update).toHaveBeenCalledWith({
+        where: { id: 7 },
+        data: { email: "ada.king@uni.edu", emailVerified: new Date("2026-12-13T10:00:00.000Z") },
+        select: { id: true },
+      });
+      vi.useRealTimers();
+    });
+
+    it("returns false when another user already has the email", async () => {
+      prismaMock.user.update.mockRejectedValue(prismaError("P2002"));
+
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).resolves.toBe(false);
+    });
+
+    it("passes every other database error on", async () => {
+      prismaMock.user.update.mockRejectedValue(prismaError("P1001"));
+
+      await expect(repository.updateVerifiedEmail(7, "ada.king@uni.edu")).rejects.toThrow();
+    });
+  });
+
+  describe("findMetadataById (#176, #131 criterion 31)", () => {
+    it("returns the metadata object of that user, and selects nothing else", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({ metadata: { sessionTimeout: 30 } });
+
+      await expect(repository.findMetadataById(7)).resolves.toEqual({ sessionTimeout: 30 });
+      expect(prismaMock.user.findUnique).toHaveBeenCalledWith({
+        where: { id: 7 },
+        select: { metadata: true },
+      });
+    });
+
+    it.each([
+      [null],
+      [[]],
+      ["text"],
+    ])("returns an empty object when the stored value is %j", async (stored) => {
+      prismaMock.user.findUnique.mockResolvedValue({ metadata: stored });
+
+      await expect(repository.findMetadataById(7)).resolves.toEqual({});
+    });
+
+    it("returns null when the user does not exist", async () => {
+      prismaMock.user.findUnique.mockResolvedValue(null);
+
+      await expect(repository.findMetadataById(7)).resolves.toBeNull();
+    });
+  });
+
+  describe("updateMetadata (#176, #131 criterion 31)", () => {
+    it("writes the metadata of that user, and no other field", async () => {
+      prismaMock.user.update.mockResolvedValue({ id: 7 });
+
+      await repository.updateMetadata(7, { sessionTimeout: 30 });
+
+      expect(prismaMock.user.update).toHaveBeenCalledWith({
+        where: { id: 7 },
+        data: { metadata: { sessionTimeout: 30 } },
+        select: { id: true },
+      });
     });
   });
 

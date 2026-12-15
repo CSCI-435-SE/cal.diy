@@ -5,9 +5,11 @@ import type { IFeatureRepository } from "@calcom/features/flags/repositories/Pri
 import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
 import type {
   OidcAccountKeyDto,
+  OidcEmailChangeNoticeDto,
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
 } from "@calcom/lib/dto/OidcSignInDto";
+import { emailSchema } from "@calcom/lib/emailSchema";
 import logger from "@calcom/lib/logger";
 import { randomString } from "@calcom/lib/random";
 import slugify from "@calcom/lib/slugify";
@@ -17,6 +19,8 @@ const log = logger.getSubLogger({ prefix: ["auth", "oidc", "OidcSignInService"] 
 const DISABLE_SIGNUP_FEATURE = "disable-signup";
 const USERNAME_SUFFIX_LENGTH = 6;
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
+const EMAIL_CHANGE_NOTICE_KEY = "oidcEmailChangeNotice";
+const MAX_NOTICE_EMAIL_LENGTH = 254;
 
 function readText(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -80,6 +84,12 @@ function canAutoLink(
   return candidate.emailVerified;
 }
 
+function isSameNotice(stored: unknown, notice: OidcEmailChangeNoticeDto): boolean {
+  if (stored === null || typeof stored !== "object") return false;
+  const { providerName, newEmail } = stored as Record<string, unknown>;
+  return providerName === notice.providerName && newEmail === notice.newEmail;
+}
+
 export type OidcSignInError =
   | "unknown-provider"
   | "missing-email"
@@ -109,6 +119,10 @@ export interface IOidcSignInServiceDeps {
     | "findUserIdByEmailIncludeSecondaryEmails"
     | "findUserByEmail"
     | "findUserIdBySecondaryEmail"
+    | "findUserIdByEmailIgnoreCaseIncludeSecondaryEmails"
+    | "updateVerifiedEmail"
+    | "findMetadataById"
+    | "updateMetadata"
     | "createAccount"
     | "createUserWithAccount"
   >;
@@ -137,7 +151,10 @@ export class OidcSignInService {
     const linkedUser = await this.deps.signInRepository.findUserByAccount({ provider, providerAccountId });
     // The same code that the password login throws for a locked user (ErrorCode.UserAccountLocked).
     if (linkedUser?.locked) return this.reject("user-account-locked", provider);
-    if (linkedUser) return { allowed: true, user: linkedUser, isNewUser: false };
+    if (linkedUser) {
+      const user = await this.followEmailChange(oidcProvider, linkedUser, address);
+      return { allowed: true, user, isNewUser: false };
+    }
 
     const existingUserId = await this.deps.signInRepository.findUserIdByEmailIncludeSecondaryEmails(
       address.email
@@ -204,6 +221,86 @@ export class OidcSignInService {
       },
       isNewUser: false,
     };
+  }
+
+  /**
+   * The email of a returning user follows the provider (#131 criterion 31). The user is already
+   * known by the Account row, so the email decides nothing about who the login is. An email that
+   * Cal.diy cannot use never stops the login: the user keeps the old email and gets a notice.
+   */
+  private async followEmailChange(
+    oidcProvider: OidcSignInProvider,
+    linkedUser: OidcLinkedUserDto,
+    address: OidcEmailAddress
+  ): Promise<OidcLinkedUserDto> {
+    if (linkedUser.email.toLowerCase() === address.email) return linkedUser;
+
+    const provider = getOidcNextAuthProviderId(oidcProvider.id);
+    if (await this.useNewEmail(oidcProvider, linkedUser, address)) {
+      log.info("OIDC login changed the email of the user", { provider, userId: linkedUser.id });
+      await this.setEmailChangeNotice(linkedUser.id, provider, null);
+      return { ...linkedUser, email: address.email };
+    }
+
+    await this.setEmailChangeNotice(linkedUser.id, provider, {
+      providerName: oidcProvider.displayName,
+      newEmail: address.email.slice(0, MAX_NOTICE_EMAIL_LENGTH),
+      date: new Date().toISOString(),
+    });
+    return linkedUser;
+  }
+
+  private async useNewEmail(
+    oidcProvider: OidcSignInProvider,
+    linkedUser: OidcLinkedUserDto,
+    address: OidcEmailAddress
+  ): Promise<boolean> {
+    // The TOTP step comes after this service. A party with the provider login and without the
+    // second factor must not be able to move the address that gets the reset links of the user.
+    if (linkedUser.twoFactorEnabled) return false;
+    // The stored email becomes a mail recipient. "a@b.com,c@d.com" has one last "@" and would be
+    // read as two recipients. The lower-cased form of a non-ASCII claim is an address that the
+    // provider never sent.
+    if (!address.isAscii || !emailSchema.safeParse(address.email).success) return false;
+    if (!isDomainAllowed(oidcProvider, address.domain)) return false;
+    // A secondary email of the user counts as taken too: a swap is a choice for the user to make in
+    // Settings (#176, question 8).
+    const holderId = await this.deps.signInRepository.findUserIdByEmailIgnoreCaseIncludeSecondaryEmails(
+      address.email
+    );
+    if (holderId !== null) return false;
+    return this.deps.signInRepository.updateVerifiedEmail(linkedUser.id, address.email);
+  }
+
+  /**
+   * Stores the notice, or removes it when `notice` is null. A stored notice for the same new email
+   * keeps its date. The notice is not worth a failed login, so an error is only logged.
+   */
+  private async setEmailChangeNotice(
+    userId: number,
+    provider: string,
+    notice: OidcEmailChangeNoticeDto | null
+  ): Promise<void> {
+    try {
+      const metadata = await this.deps.signInRepository.findMetadataById(userId);
+      if (metadata === null) return;
+      const { [EMAIL_CHANGE_NOTICE_KEY]: stored, ...rest } = metadata;
+      if (notice === null) {
+        if (stored !== undefined) await this.deps.signInRepository.updateMetadata(userId, rest);
+        return;
+      }
+      if (isSameNotice(stored, notice)) return;
+      await this.deps.signInRepository.updateMetadata(userId, {
+        ...rest,
+        [EMAIL_CHANGE_NOTICE_KEY]: { ...notice },
+      });
+    } catch (error) {
+      log.warn("OIDC email change notice was not saved", {
+        provider,
+        userId,
+        error: error instanceof Error ? error.name : "unknown",
+      });
+    }
   }
 
   private async isSignupDisabledSiteWide(): Promise<boolean> {

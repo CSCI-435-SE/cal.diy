@@ -414,6 +414,13 @@ export const userMetadata = z
       .string()
       .transform((data) => data.toLowerCase())
       .optional(),
+    oidcEmailChangeNotice: z
+      .object({
+        providerName: z.string(),
+        newEmail: z.string(),
+        date: z.string(),
+      })
+      .optional(),
     migratedToOrgFrom: z
       .object({
         username: z.string().or(z.null()).optional(),
