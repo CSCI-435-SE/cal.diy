@@ -60,6 +60,50 @@ Each user has a fixed `id` in the realm file, which Keycloak sends as the `sub` 
 
 Keycloak sends `email_verified: false` for a user with no email, so the `noemail` token also looks unverified. The login flow has to check for a missing `email` before it checks `email_verified`, or this user gets `unverified-email` instead of `missing-email`.
 
+## Run the end-to-end test
+
+`apps/web/playwright/login.oidc.e2e.ts` signs the test users in through this Keycloak (#194). It creates the provider itself, so you don't have to add one.
+
+> **The test deletes local data.** Before and after each test, it removes any Cal.diy provider that has this issuer and client ID, and the Cal.diy users of this realm. This includes a provider you added for the [demo](#demo).
+
+1. Start Keycloak and [check that it is up](#check-that-it-is-up).
+2. Start the database and Cal.diy on `http://localhost:3000`. The database must be seeded, and `CALENDSO_ENCRYPTION_KEY` must be set in `.env`.
+3. From the repo root, run the test. On Windows, use Git Bash.
+
+   ```bash
+   PLAYWRIGHT_HEADLESS=1 yarn e2e apps/web/playwright/login.oidc.e2e.ts
+   ```
+
+   Expect `4 passed`. To watch the browser, leave out `PLAYWRIGHT_HEADLESS=1`.
+
+If Keycloak isn't running, the result is `4 skipped`, not a failure. The tests also skip in CI, which has no Keycloak yet (#197).
+
+## Demo
+
+This shows the feature by hand: an admin adds a provider, then users sign in with it. Start Keycloak, the database and Cal.diy first.
+
+**Add the provider**
+
+1. Sign in to Cal.diy as an admin, and open **Settings → Admin → Identity providers**.
+2. Click **Add provider**, and enter the [values above](#values-for-the-caldiy-admin-page). Turn on **Allow new accounts**.
+3. Click **Test connection**, and expect "Connection OK". Then click **Save** and close the dialog.
+4. Turn the provider on with its switch in the list.
+
+**Sign in as each user**
+
+For each row, open `http://localhost:3000/auth/login` in a new private window and click **Continue with Keycloak**. Close all private windows between users. Otherwise Keycloak remembers the last user and doesn't ask for a password.
+
+| Sign in as | Expected result |
+|---|---|
+| `verified` | Signed in to a new Cal.diy account for `verified@example.com` [14] |
+| `verified` again | Signed in to the same account, with no second one created [14] |
+| `unverified` | An error page that asks the user to verify their email address. No account is created. [15] |
+| `noemail` | An error page that says the provider did not share an email address. No account is created. [16] |
+
+**Reset the demo**
+
+Run the end-to-end test. It removes the provider and the realm's Cal.diy users, so the next `verified` login is a first login again.
+
 ## Stop and reset
 
 ```bash
