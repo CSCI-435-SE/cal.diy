@@ -677,6 +677,58 @@ describe("OidcProviderService", () => {
     });
   });
 
+  describe("unexpected repository errors on the other paths", () => {
+    it.each([
+      {
+        path: "list",
+        operation: "list",
+        arrange: () => providerRepository.list.mockRejectedValue(new Error(`boom ${CIPHERTEXT}`)),
+        run: () => service.list(),
+      },
+      {
+        path: "the provider count before create",
+        operation: "list",
+        arrange: () => providerRepository.list.mockRejectedValue(new Error(`boom ${CIPHERTEXT}`)),
+        run: () => service.create(validCreateInput, ADMIN_ID),
+      },
+      {
+        path: "the lookup before enable",
+        operation: "find",
+        arrange: () => providerRepository.findById.mockRejectedValue(new Error(`boom ${CIPHERTEXT}`)),
+        run: () => service.setEnabled("prov_1", true, ADMIN_ID),
+      },
+      {
+        path: "the enable write",
+        operation: "enable",
+        arrange: () =>
+          providerRepository.setEnabledIfIssuerUnchanged.mockRejectedValue(new Error(`boom ${CIPHERTEXT}`)),
+        run: () => service.setEnabled("prov_1", true, ADMIN_ID),
+      },
+      {
+        path: "disable",
+        operation: "disable",
+        arrange: () => providerRepository.setEnabled.mockRejectedValue(new Error(`boom ${CIPHERTEXT}`)),
+        run: () => service.setEnabled("prov_1", false, ADMIN_ID),
+      },
+    ])("replaces an error from $path that prints the ciphertext with a generic one, and logs only its name", async ({
+      operation,
+      arrange,
+      run,
+    }) => {
+      arrange();
+
+      const error = await captureError(run);
+
+      expect((error as ErrorWithCode).code).toBe(ErrorCode.InternalServerError);
+      expect((error as Error).message).toBe(`Could not ${operation} the OIDC provider`);
+      expect(mockLog.error).toHaveBeenCalledWith("OIDC provider repository call failed", {
+        operation,
+        errorName: "Error",
+      });
+      expectNoSecretIn(error);
+    });
+  });
+
   describe("testDiscovery", () => {
     it("validates the issuer and returns the discovery result without touching stored providers", async () => {
       discoveryService.testDiscovery.mockResolvedValue({ status: "issuer_mismatch" });

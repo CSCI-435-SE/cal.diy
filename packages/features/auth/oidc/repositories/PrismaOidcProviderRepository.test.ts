@@ -468,6 +468,10 @@ describe("PrismaOidcProviderRepository", () => {
       const result = await repository.deleteIfDisabledAndUnlinked("prov_1");
 
       expect(result).toEqual({ deleted: false, reason: "enabled" });
+      expect(tx.oidcProvider.findUnique).toHaveBeenCalledWith({
+        where: { id: "prov_1" },
+        select: { enabled: true },
+      });
       expect(tx.account.findMany).not.toHaveBeenCalled();
       expect(tx.oidcProvider.deleteMany).not.toHaveBeenCalled();
     });

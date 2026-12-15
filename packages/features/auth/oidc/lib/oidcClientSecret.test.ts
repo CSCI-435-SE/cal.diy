@@ -75,13 +75,13 @@ describe("getOidcEncryptionKeyStatus", () => {
   });
 
   it.each([
-    ["a 32-byte key", VALID_KEY, "ok"],
-    ["a 32-byte non-ASCII key measured in latin1", `éé${"a".repeat(30)}`, "ok"],
-    ["an empty key", "", "missing"],
-    ["an undefined key", undefined, "missing"],
-    ["a 31-byte key", VALID_KEY.slice(1), "invalid_length"],
-    ["a 33-byte key", `${VALID_KEY}x`, "invalid_length"],
-  ])("reports %s as %s", (_, key, status) => {
+    ["a 32-byte key", "ok", VALID_KEY],
+    ["a 32-byte non-ASCII key measured in latin1", "ok", `éé${"a".repeat(30)}`],
+    ["an empty key", "missing", ""],
+    ["an undefined key", "missing", undefined],
+    ["a 31-byte key", "invalid_length", VALID_KEY.slice(1)],
+    ["a 33-byte key", "invalid_length", `${VALID_KEY}x`],
+  ])("reports %s as %s", (_, status, key) => {
     vi.stubEnv("CALENDSO_ENCRYPTION_KEY", key);
 
     expect(getOidcEncryptionKeyStatus()).toBe(status);
