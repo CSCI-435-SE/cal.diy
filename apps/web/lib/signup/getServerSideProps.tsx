@@ -1,5 +1,6 @@
 import process from "node:process";
 import { getServerSession } from "@calcom/features/auth/lib/getServerSession";
+import { getOidcProviderRepository } from "@calcom/features/auth/oidc/di/OidcProviderRepository.container";
 import { getOrgUsernameFromEmail } from "@calcom/features/auth/signup/utils/getOrgUsernameFromEmail";
 import { FeaturesRepository } from "@calcom/features/flags/features.repository";
 import { IS_SELF_HOSTED, WEBAPP_URL } from "@calcom/lib/constants";
@@ -9,7 +10,6 @@ import { teamMetadataSchema } from "@calcom/prisma/zod-utils";
 import { IS_GOOGLE_LOGIN_ENABLED } from "@server/lib/constants";
 import type { GetServerSidePropsContext } from "next";
 import { z } from "zod";
-import type { OidcProviderForLogin } from "~/auth/lib/oidcLoginButtons";
 import { toOidcSignupButtons } from "~/auth/lib/oidcLoginButtons";
 
 const checkValidEmail = (email: string) => emailSchema.safeParse(email).success;
@@ -55,8 +55,7 @@ export const getServerSideProps = async (ctx: GetServerSidePropsContext) => {
     } as const;
   }
 
-  // Empty until #136 merges; then this becomes getOidcProviderRepository().findEnabled().
-  const enabledOidcProviders: OidcProviderForLogin[] = [];
+  const enabledOidcProviders = await getOidcProviderRepository().findEnabled();
 
   const props = {
     redirectUrl,

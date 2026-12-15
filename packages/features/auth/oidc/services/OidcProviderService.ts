@@ -5,6 +5,7 @@ import {
 import { OIDC_PROVIDER_ERROR_KEYS } from "@calcom/features/auth/oidc/lib/oidcProviderErrorKeys";
 import { getOidcNextAuthProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import {
+  MAX_OIDC_PROVIDERS,
   oidcIssuerSchema,
   oidcProviderCreateSchema,
   oidcProviderUpdateSchema,
@@ -49,8 +50,6 @@ function toResponse(provider: OidcProviderDto): OidcProviderWithCallbackUrlDto {
 function concurrentChangeError(): ErrorWithCode {
   return ErrorWithCode.Factory.BadRequest(OIDC_PROVIDER_ERROR_KEYS.changedConcurrently);
 }
-
-export const MAX_OIDC_PROVIDERS = 10;
 
 export type OidcProviderCreateInput = z.input<typeof oidcProviderCreateSchema>;
 export type OidcProviderUpdateInput = z.input<typeof oidcProviderUpdateSchema>;
