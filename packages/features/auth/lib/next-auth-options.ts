@@ -152,7 +152,9 @@ const checkIfUserShouldBelongToOrg = async (idP: IdentityProvider, email: string
  * Extracted for testability
  */
 export async function authorizeCredentials(
-  credentials: Record<"email" | "password" | "totpCode" | "backupCode", string> | undefined
+  credentials:
+    | (Record<"email" | "password" | "totpCode" | "backupCode", string> & { totpToken?: string })
+    | undefined
 ): Promise<User | null> {
   log.debug("CredentialsProvider:credentials:authorize", safeStringify({ credentials }));
   if (!credentials) {
@@ -178,15 +180,26 @@ export async function authorizeCredentials(
     identifier: hashEmail(user.email),
   });
 
-  // Users without a password must use their identity provider (Google/SAML) to login
-  if (!user.password?.hash) {
-    throw new Error(ErrorCode.IncorrectEmailPassword);
-  }
+  if (credentials.totpToken) {
+    // The token from loginWithTotp proves an identity-provider login and stands in for the password,
+    // so it is only accepted for its own email and only when a second factor is checked below.
+    const tokenEmail = await (await import("./verifyJwt"))
+      .default(credentials.totpToken)
+      .then(({ payload }) => payload.email)
+      .catch(() => null);
+    if (!user.twoFactorEnabled || tokenEmail !== user.email) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
+  } else {
+    // Users without a password must use their identity provider (Google/SAML) to login
+    if (!user.password?.hash) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
 
-  // Always verify password for users who have one
-  const isCorrectPassword = await verifyPassword(credentials.password, user.password.hash);
-  if (!isCorrectPassword) {
-    throw new Error(ErrorCode.IncorrectEmailPassword);
+    const isCorrectPassword = await verifyPassword(credentials.password, user.password.hash);
+    if (!isCorrectPassword) {
+      throw new Error(ErrorCode.IncorrectEmailPassword);
+    }
   }
 
   if (user.twoFactorEnabled && credentials.backupCode) {
@@ -260,7 +273,7 @@ export async function authorizeCredentials(
     }
 
     // User's password is valid and two-factor authentication is enabled
-    if (isPasswordValid(credentials.password, false, true) && user.twoFactorEnabled) return role;
+    if (isPasswordValid(credentials.password ?? "", false, true) && user.twoFactorEnabled) return role;
     // Code is running in a development environment
     if (isENVDev) return role;
     // By this point it is an ADMIN without valid security conditions
@@ -274,7 +287,7 @@ export async function authorizeCredentials(
   };
 
   if (role === "INACTIVE_ADMIN") {
-    const passwordValid = isPasswordValid(credentials.password, false, true);
+    const passwordValid = isPasswordValid(credentials.password ?? "", false, true);
     const has2FA = user.twoFactorEnabled;
 
     let reason: "both" | "password" | "2fa";
@@ -448,16 +461,16 @@ export const getOptions = ({
           locale: session?.locale ?? token.locale ?? "en",
           name: session?.name ?? token.name,
           username: session?.username ?? token.username,
-          email: session?.email ?? token.email,
           // Read from the database, never from the update payload, which the client controls
+          email: currentUser?.email ?? token.email,
           requiresTwoFactorSetup: currentUser
             ? await requiresTwoFactorSetup(currentUser)
             : token.requiresTwoFactorSetup,
         } as JWT;
       }
-      const autoMergeIdentities = async () => {
+      const autoMergeIdentities = async (where: { id: number } | { email: string }) => {
         const existingUser = await prisma.user.findFirst({
-          where: { email: token.email! },
+          where,
           select: {
             id: true,
             username: true,
@@ -526,6 +539,7 @@ export const getOptions = ({
         return {
           ...existingUserWithoutTeamsField,
           ...token,
+          email: existingUser.email,
           requiresTwoFactorSetup: await requiresTwoFactorSetup({ twoFactorEnabled, identityProvider }),
           profileId: profile.id,
           upId,
@@ -549,7 +563,10 @@ export const getOptions = ({
         } as JWT;
       };
       if (!user) {
-        return await autoMergeIdentities();
+        // By id, not email: tokens issued before #184 can carry an email the client set through a session update
+        const userId = Number(token.sub);
+        if (!userId) return token;
+        return await autoMergeIdentities({ id: userId });
       }
       if (!account) {
         return token;
@@ -667,7 +684,7 @@ export const getOptions = ({
           log.warn("callbacks:jwt:accountType:oauth - unknown provider, falling back to auto-merge", {
             provider: account.provider,
           });
-          return await autoMergeIdentities();
+          return await autoMergeIdentities({ email: token.email! });
         }
 
         const existingUser = await prisma.user.findFirst({
@@ -684,7 +701,7 @@ export const getOptions = ({
         });
 
         if (!existingUser) {
-          return await autoMergeIdentities();
+          return await autoMergeIdentities({ email: token.email! });
         }
 
         const grantedScopes = account.scope?.split(" ") ?? [];
@@ -822,7 +839,7 @@ export const getOptions = ({
       }
 
       if (account.type === "email") {
-        return await autoMergeIdentities();
+        return await autoMergeIdentities({ email: token.email! });
       }
 
       log.warn(

@@ -198,6 +198,12 @@ vi.mock("./signJwt", () => ({
   default: vi.fn().mockResolvedValue("mock-jwt"),
 }));
 
+const mockVerifyJwt = vi.fn();
+
+vi.mock("./verifyJwt", () => ({
+  default: (...args: unknown[]) => mockVerifyJwt(...args),
+}));
+
 vi.mock("./dub", () => ({
   dub: { track: { lead: vi.fn() } },
 }));
@@ -344,6 +350,138 @@ describe("CredentialsProvider authorize", () => {
           totpCode: "123456",
         } as any)
       ).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+  });
+
+  describe("TOTP step after an identity-provider login", () => {
+    const originalKey = process.env.CALENDSO_ENCRYPTION_KEY;
+
+    beforeEach(async () => {
+      process.env.CALENDSO_ENCRYPTION_KEY = "test";
+      const { symmetricDecrypt } = await import("@calcom/lib/crypto");
+      vi.mocked(symmetricDecrypt).mockReturnValue("a".repeat(32));
+      mockVerifyJwt.mockResolvedValue({ payload: { email: "test@example.com" } });
+    });
+
+    afterEach(() => {
+      process.env.CALENDSO_ENCRYPTION_KEY = originalKey;
+    });
+
+    type Credentials = Parameters<typeof authorizeCredentials>[0];
+
+    const createTwoFactorUser = (overrides: Parameters<typeof createMockUser>[0] = {}) =>
+      createMockUser({ twoFactorEnabled: true, twoFactorSecret: "encrypted_secret", ...overrides });
+
+    // What login-view sends after the provider redirect: no password, just the code and the signed token
+    const submitCode = (totpToken?: string) =>
+      authorizeCredentials({
+        email: "test@example.com",
+        totpCode: "123456",
+        ...(totpToken && { totpToken }),
+      } as Credentials);
+
+    it("signs in a Google user with no password when the token and the code are valid", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(
+        createTwoFactorUser({ password: null, identityProvider: IdentityProvider.GOOGLE })
+      );
+
+      const result = await submitCode("signed-token");
+
+      expect(mockVerifyJwt).toHaveBeenCalledWith("signed-token");
+      expect(result?.email).toBe("test@example.com");
+    });
+
+    it("signs in a user who has a password without asking for it again", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      const result = await submitCode("signed-token");
+
+      expect(verifyPassword).not.toHaveBeenCalled();
+      expect(result?.email).toBe("test@example.com");
+    });
+
+    it("rejects a wrong code even with a valid token", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(
+        createTwoFactorUser({ password: null, identityProvider: IdentityProvider.GOOGLE })
+      );
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectTwoFactorCode);
+    });
+
+    it("rejects a valid token with no code", async () => {
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(
+        authorizeCredentials({ email: "test@example.com", totpToken: "signed-token" } as Credentials)
+      ).rejects.toThrow(ErrorCode.SecondFactorRequired);
+    });
+
+    it("rejects an email and a valid code without a token for a user with a password", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode()).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a token that was signed for another email", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockVerifyJwt.mockResolvedValue({ payload: { email: "attacker@example.com" } });
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a token that fails verification (forged, tampered or expired)", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      mockVerifyJwt.mockRejectedValue(new Error("JWTExpired"));
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("rejects a valid token for a user without 2FA, so the token alone never signs anyone in", async () => {
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createMockUser({ password: null }));
+
+      await expect(submitCode("signed-token")).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+    });
+
+    it("still checks the password for a password login with 2FA", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(false);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      await expect(
+        authorizeCredentials({ email: "test@example.com", password: "wrong", totpCode: "123456", backupCode: "" })
+      ).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
+      expect(mockVerifyJwt).not.toHaveBeenCalled();
+    });
+
+    it("signs in a password login with 2FA when the password and the code are valid", async () => {
+      const { totpAuthenticatorCheck } = await import("@calcom/lib/totp");
+      vi.mocked(totpAuthenticatorCheck).mockReturnValue(true);
+      vi.mocked(verifyPassword).mockResolvedValue(true);
+      mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
+
+      const result = await authorizeCredentials({
+        email: "test@example.com",
+        password: "password123",
+        totpCode: "123456",
+        backupCode: "",
+      });
+
+      expect(verifyPassword).toHaveBeenCalledWith("password123", "$2a$10$hashedpassword");
+      expect(result?.email).toBe("test@example.com");
     });
   });
 
@@ -1441,6 +1579,106 @@ describe("requiresTwoFactorSetup in the token and session callbacks", () => {
     } as SessionParams);
 
     expect(session.user.requiresTwoFactorSetup).toBe(true);
+  });
+});
+
+describe("token refresh and session update pick the user by id (#184)", () => {
+  type Callbacks = NonNullable<ReturnType<typeof import("./next-auth-options").getOptions>["callbacks"]>;
+  type JwtParams = Parameters<NonNullable<Callbacks["jwt"]>>[0];
+  let callbacks: Callbacks;
+
+  const dbUser = {
+    id: 1,
+    email: "user@example.com",
+    username: "testuser",
+    name: "Test",
+    role: "USER",
+    locale: "en",
+    avatarUrl: null,
+    movedToProfileId: null,
+    twoFactorEnabled: false,
+    identityProvider: IdentityProvider.CAL,
+    teams: [],
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    const prismaModule = await import("@calcom/prisma");
+    Object.assign(prismaModule.default.user, { findFirst: mockPrismaUserFindFirst });
+    Object.assign(prismaModule.default, { membership: { findUnique: vi.fn().mockResolvedValue(null) } });
+    mockPrismaUserFindFirst.mockResolvedValue(dbUser);
+
+    const { ProfileRepository } = await import("@calcom/features/profile/repositories/ProfileRepository");
+    vi.mocked(ProfileRepository.findAllProfilesForUserIncludingMovedUser).mockResolvedValue([
+      { id: 1, upId: "usr_1" },
+    ] as Awaited<ReturnType<typeof ProfileRepository.findAllProfilesForUserIncludingMovedUser>>);
+    vi.mocked(ProfileRepository.findByUpIdWithAuth).mockResolvedValue({
+      id: 1,
+      username: "testuser",
+      organization: null,
+    } as Awaited<ReturnType<typeof ProfileRepository.findByUpIdWithAuth>>);
+
+    const { getOptions } = await import("./next-auth-options");
+    callbacks = getOptions({ getDubId: () => undefined, getTrackingData: () => ({}) }).callbacks as Callbacks;
+  });
+
+  const runJwt = (params: Partial<JwtParams>) => callbacks.jwt!(params as JwtParams);
+
+  it("reads the user on refresh by token.sub and replaces an email the client set", async () => {
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "victim@example.com", upId: "usr_1" },
+    });
+
+    expect(mockPrismaUserFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 1 } }));
+    expect(result.email).toBe("user@example.com");
+    expect(result.sub).toBe("1");
+  });
+
+  it("returns the token unchanged on refresh when it has no user id", async () => {
+    const token = { email: "user@example.com" };
+
+    const result = await runJwt({ token });
+
+    expect(mockPrismaUserFindFirst).not.toHaveBeenCalled();
+    expect(result).toBe(token);
+  });
+
+  it("takes the email from the database on update, not from the client payload", async () => {
+    mockUserRepoFindById.mockResolvedValue(dbUser);
+
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "user@example.com" },
+      trigger: "update",
+      session: { email: "victim@example.com" },
+    });
+
+    expect(mockUserRepoFindById).toHaveBeenCalledWith({ id: 1 });
+    expect(result.email).toBe("user@example.com");
+  });
+
+  it("keeps the token's email on update when the user row is not found", async () => {
+    mockUserRepoFindById.mockResolvedValue(null);
+
+    const result = await runJwt({
+      token: { sub: "1", id: 1, email: "user@example.com" },
+      trigger: "update",
+      session: { email: "victim@example.com" },
+    });
+
+    expect(result.email).toBe("user@example.com");
+  });
+
+  it("still looks up by email for an email-link sign-in", async () => {
+    await runJwt({
+      token: { sub: "1", email: "user@example.com" },
+      user: { id: 1, email: "user@example.com" },
+      account: { type: "email", provider: "email", providerAccountId: "user@example.com" },
+    });
+
+    expect(mockPrismaUserFindFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { email: "user@example.com" } })
+    );
   });
 });
 
