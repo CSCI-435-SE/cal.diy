@@ -7,6 +7,9 @@ const prismaMock = {
   account: { findUnique: vi.fn(), create: vi.fn() },
   user: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   secondaryEmail: { findUnique: vi.fn() },
+  membership: { updateMany: vi.fn() },
+  verificationToken: { deleteMany: vi.fn() },
+  $transaction: vi.fn(),
 };
 
 const repository = new PrismaOidcSignInRepository(prismaMock as unknown as PrismaClient);
@@ -26,6 +29,8 @@ const newUser = {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // The array form: every statement runs, and one failure fails the whole call.
+  prismaMock.$transaction.mockImplementation((statements: Promise<unknown>[]) => Promise.all(statements));
 });
 
 describe("PrismaOidcSignInRepository", () => {
@@ -104,6 +109,11 @@ describe("PrismaOidcSignInRepository", () => {
       locked: false,
       role: "ADMIN",
       emailVerified: new Date("2026-01-01T00:00:00Z"),
+      username: "ada",
+      invitedTo: null,
+      identityProvider: "CAL",
+      _count: { accounts: 0 },
+      password: { userId: 42 },
       accounts: [],
     };
 
@@ -126,6 +136,42 @@ describe("PrismaOidcSignInRepository", () => {
         role: "ADMIN",
         emailVerified: true,
         hasOidcAccount: false,
+        hasAccount: false,
+        identityProvider: "CAL",
+        hasPassword: true,
+        hasUsername: true,
+        invitedTo: null,
+      });
+    });
+
+    it("reports a user with an Account row of a provider that is not OIDC, and the identity provider", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({
+        ...row,
+        identityProvider: "GOOGLE",
+        _count: { accounts: 1 },
+      });
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toMatchObject({
+        hasOidcAccount: false,
+        hasAccount: true,
+        identityProvider: "GOOGLE",
+      });
+    });
+
+    it("reports an invited row: no password, no username, and the team of the invite (#131 criterion 29)", async () => {
+      prismaMock.user.findUnique.mockResolvedValue({
+        ...row,
+        emailVerified: null,
+        username: null,
+        password: null,
+        invitedTo: 300,
+      });
+
+      await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toMatchObject({
+        emailVerified: false,
+        hasPassword: false,
+        hasUsername: false,
+        invitedTo: 300,
       });
     });
 
@@ -151,7 +197,7 @@ describe("PrismaOidcSignInRepository", () => {
       await expect(repository.findUserByEmail("ada@uni.edu")).resolves.toBeNull();
     });
 
-    it("selects no password and no other field", async () => {
+    it("selects no password hash and no other field", async () => {
       prismaMock.user.findUnique.mockResolvedValue(row);
 
       await repository.findUserByEmail("ada@uni.edu");
@@ -163,8 +209,122 @@ describe("PrismaOidcSignInRepository", () => {
         locked: true,
         role: true,
         emailVerified: true,
+        username: true,
+        invitedTo: true,
+        identityProvider: true,
+        _count: { select: { accounts: true } },
+        password: { select: { userId: true } },
         accounts: { where: { provider: { startsWith: "oidc-" } }, select: { id: true }, take: 1 },
       });
+    });
+  });
+
+  describe("acceptInviteWithAccount (#176, #131 criterion 29)", () => {
+    const invite = { ...newUser, userId: 51, invitedTo: 300 as number | null };
+
+    beforeEach(() => {
+      prismaMock.user.update.mockResolvedValue({ id: 51 });
+      prismaMock.membership.updateMany.mockResolvedValue({ count: 1 });
+      prismaMock.verificationToken.deleteMany.mockResolvedValue({ count: 1 });
+    });
+
+    it("writes only to the user that is still the invited row of the lookup", async () => {
+      await expect(repository.acceptInviteWithAccount(invite)).resolves.toBe(true);
+
+      expect(prismaMock.user.update.mock.calls[0][0].where).toEqual({
+        id: 51,
+        email: "ada@uni.edu",
+        emailVerified: null,
+        username: null,
+        invitedTo: 300,
+        identityProvider: "CAL",
+        role: "USER",
+        twoFactorEnabled: false,
+        locked: false,
+        password: { is: null },
+        accounts: { none: {} },
+      });
+    });
+
+    it("sets the verified date, the name and the username, and creates the Account row in the same write", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(prismaMock.user.update.mock.calls[0][0].data).toEqual({
+        emailVerified: new Date("2026-12-13T10:00:00.000Z"),
+        name: "Ada Lovelace",
+        username: "ada-lovelace-x1y2z3",
+        accounts: {
+          create: {
+            type: "oauth",
+            provider: "oidc-prov_1",
+            providerAccountId: "sub-123",
+            providerEmail: "ada@uni.edu",
+          },
+        },
+      });
+      expect(prismaMock.account.create).not.toHaveBeenCalled();
+      vi.useRealTimers();
+    });
+
+    it("does not change the email, the password, the role or the identity provider", async () => {
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(Object.keys(prismaMock.user.update.mock.calls[0][0].data).sort()).toEqual([
+        "accounts",
+        "emailVerified",
+        "name",
+        "username",
+      ]);
+    });
+
+    it("accepts only the pending membership row of the user in the team of the invite", async () => {
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(prismaMock.membership.updateMany).toHaveBeenCalledTimes(1);
+      expect(prismaMock.membership.updateMany).toHaveBeenCalledWith({
+        where: { userId: 51, teamId: 300, accepted: false },
+        data: { accepted: true },
+      });
+    });
+
+    it("touches no membership when the user has no team", async () => {
+      await expect(repository.acceptInviteWithAccount({ ...invite, invitedTo: null })).resolves.toBe(true);
+
+      expect(prismaMock.membership.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.user.update.mock.calls[0][0].where.invitedTo).toBeNull();
+    });
+
+    it("deletes the team invite tokens of that email, and no other token", async () => {
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(prismaMock.verificationToken.deleteMany).toHaveBeenCalledWith({
+        where: { identifier: "ada@uni.edu", teamId: { not: null } },
+      });
+    });
+
+    it("runs the three statements as one transaction", async () => {
+      await repository.acceptInviteWithAccount(invite);
+
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+      expect(prismaMock.$transaction.mock.calls[0][0]).toHaveLength(3);
+    });
+
+    it.each([
+      ["P2002", "the username or the provider and sub are taken"],
+      ["P2025", "the user is no longer the invited row"],
+    ])("returns false on %s, when %s", async (code) => {
+      prismaMock.user.update.mockRejectedValue(prismaError(code));
+
+      await expect(repository.acceptInviteWithAccount(invite)).resolves.toBe(false);
+    });
+
+    it("passes every other database error on", async () => {
+      prismaMock.user.update.mockRejectedValue(prismaError("P1001"));
+
+      await expect(repository.acceptInviteWithAccount(invite)).rejects.toThrow();
     });
   });
 

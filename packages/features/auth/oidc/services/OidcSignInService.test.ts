@@ -12,6 +12,7 @@ const signInRepository = {
   updateVerifiedEmail: vi.fn(),
   findMetadataById: vi.fn(),
   updateMetadata: vi.fn(),
+  acceptInviteWithAccount: vi.fn(),
   createAccount: vi.fn(),
   createUserWithAccount: vi.fn(),
 };
@@ -41,8 +42,20 @@ const existingUser = {
   role: "USER" as const,
   emailVerified: true,
   hasOidcAccount: false,
+  hasAccount: false,
+  identityProvider: "CAL" as "CAL" | "GOOGLE" | "SAML" | "AZUREAD" | "OIDC",
+  hasPassword: true,
+  hasUsername: true,
+  invitedTo: null as number | null,
 };
-
+const invitedUser = {
+  ...existingUser,
+  id: 51,
+  emailVerified: false,
+  hasPassword: false,
+  hasUsername: false,
+  invitedTo: 300 as number | null,
+};
 const verifiedClaims = { sub: "sub-123", email: "ada@uni.edu", email_verified: true, name: "Ada Lovelace" };
 
 function signIn(
@@ -63,6 +76,7 @@ function expectNoUserLookupAndNoWrite() {
 function expectNoWrite() {
   expect(signInRepository.updateVerifiedEmail).not.toHaveBeenCalled();
   expect(signInRepository.updateMetadata).not.toHaveBeenCalled();
+  expect(signInRepository.acceptInviteWithAccount).not.toHaveBeenCalled();
   expect(signInRepository.createAccount).not.toHaveBeenCalled();
   expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
 }
@@ -87,6 +101,7 @@ beforeEach(() => {
   signInRepository.updateVerifiedEmail.mockResolvedValue(true);
   signInRepository.findMetadataById.mockResolvedValue({});
   signInRepository.updateMetadata.mockResolvedValue(undefined);
+  signInRepository.acceptInviteWithAccount.mockResolvedValue(true);
   signInRepository.createAccount.mockResolvedValue(true);
   signInRepository.createUserWithAccount.mockResolvedValue(createdUser);
   featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(false);
@@ -446,6 +461,192 @@ describe("OidcSignInService", () => {
       signInRepository.updateVerifiedEmail.mockRejectedValue(new Error("database is down"));
 
       await expect(signIn(newEmailClaims)).rejects.toThrow("database is down");
+    });
+  });
+
+  describe("invited user (#176, #131 criterion 29)", () => {
+    /** A first login whose email is the primary email of an invited row. The provider owns no domain. */
+    function givenInvitedUser(user: Partial<typeof invitedUser> & { role?: "USER" | "ADMIN" } = {}) {
+      signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(51);
+      signInRepository.findUserByEmail.mockResolvedValue({ ...invitedUser, ...user });
+    }
+
+    async function expectNotAccepted() {
+      await expect(signIn()).resolves.toEqual({ allowed: false, error: "oidc-account-exists" });
+      expectNoWrite();
+    }
+
+    it("accepts the invite: one write adds the Account key, the name and a username to the invited user", async () => {
+      givenInvitedUser();
+
+      await expect(signIn()).resolves.toEqual({
+        allowed: true,
+        user: { id: 51, email: "ada@uni.edu", twoFactorEnabled: false, locked: false },
+        isNewUser: false,
+      });
+      expect(signInRepository.acceptInviteWithAccount).toHaveBeenCalledTimes(1);
+      expect(signInRepository.acceptInviteWithAccount).toHaveBeenCalledWith({
+        provider: "oidc-prov_1",
+        providerAccountId: "sub-123",
+        userId: 51,
+        email: "ada@uni.edu",
+        name: "Ada Lovelace",
+        username: expect.stringMatching(/^ada-lovelace-[a-z0-9]{6}$/),
+        invitedTo: 300,
+      });
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+      expect(signInRepository.createAccount).not.toHaveBeenCalled();
+    });
+
+    it("accepts the invite when new accounts are off, sign-up is disabled site-wide and the domain is not allowed", async () => {
+      givenInvitedUser();
+      providerRepository.findEnabled.mockResolvedValue([
+        { ...uniProvider, allowSignup: false, allowedDomains: ["other.org"] },
+      ]);
+      vi.stubEnv("NEXT_PUBLIC_DISABLE_SIGNUP", "true");
+      featureRepository.checkIfFeatureIsEnabledGlobally.mockResolvedValue(true);
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 51 } });
+    });
+
+    it("falls back to preferred_username and then to the local part for the name", async () => {
+      givenInvitedUser();
+
+      await signIn({
+        sub: "sub-123",
+        email: "ada@uni.edu",
+        email_verified: true,
+        preferred_username: "adal",
+      });
+      await signIn({ sub: "sub-123", email: "ada@uni.edu", email_verified: true });
+
+      expect(signInRepository.acceptInviteWithAccount.mock.calls[0][0].name).toBe("adal");
+      expect(signInRepository.acceptInviteWithAccount.mock.calls[1][0].name).toBe("ada");
+    });
+
+    it("does not accept when the provider did not verify the email", async () => {
+      givenInvitedUser();
+
+      await expect(signIn({ ...verifiedClaims, email_verified: false })).resolves.toEqual({
+        allowed: false,
+        error: "unverified-email",
+      });
+      expectNoWrite();
+    });
+
+    it("does not treat a user with a password as invited", async () => {
+      givenInvitedUser({ hasPassword: true });
+      await expectNotAccepted();
+    });
+
+    it("does not treat a user with a username as invited", async () => {
+      givenInvitedUser({ hasUsername: true });
+      await expectNotAccepted();
+    });
+
+    it("does not treat a user with a verified email as invited, and leaves that user to the auto-link rule", async () => {
+      givenInvitedUser({ emailVerified: true });
+      await expectNotAccepted();
+    });
+
+    it("does not treat a user with the ADMIN role as invited", async () => {
+      givenInvitedUser({ role: "ADMIN" });
+      await expectNotAccepted();
+    });
+
+    it("does not treat a user with an Account row of any provider as invited", async () => {
+      givenInvitedUser({ hasAccount: true });
+      await expectNotAccepted();
+    });
+
+    it.each([
+      ["GOOGLE"],
+      ["SAML"],
+      ["AZUREAD"],
+      ["OIDC"],
+    ] as const)("does not treat a user that an admin added for %s as invited", async (identityProvider) => {
+      givenInvitedUser({ identityProvider });
+      await expectNotAccepted();
+    });
+
+    it("does not treat a user with 2FA as invited", async () => {
+      givenInvitedUser({ twoFactorEnabled: true });
+      await expectNotAccepted();
+    });
+
+    it("does not accept when the email is only a secondary email of the user", async () => {
+      signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(51);
+      signInRepository.findUserByEmail.mockResolvedValue(null);
+
+      await expectNotAccepted();
+    });
+
+    it("does not accept when a secondary email row has the address", async () => {
+      givenInvitedUser();
+      signInRepository.findUserIdBySecondaryEmail.mockResolvedValue(77);
+
+      await expectNotAccepted();
+    });
+
+    it("does not accept an email with a letter that lower-cases to an ASCII letter", async () => {
+      givenInvitedUser({ email: "kim@uni.edu" });
+
+      // U+212A, the Kelvin sign, becomes "k" in lower case.
+      await expect(signIn({ ...verifiedClaims, email: "\u212aim@uni.edu" })).resolves.toEqual({
+        allowed: false,
+        error: "oidc-account-exists",
+      });
+      expect(signInRepository.findUserByEmail).toHaveBeenCalledWith("kim@uni.edu");
+      expectNoWrite();
+    });
+
+    it("rejects a locked invited user, and writes nothing", async () => {
+      givenInvitedUser({ locked: true });
+
+      await expect(signIn()).resolves.toEqual({ allowed: false, error: "user-account-locked" });
+      expectNoWrite();
+    });
+
+    it("names no team in the write when the invited user has no team", async () => {
+      givenInvitedUser({ invitedTo: null });
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 51 } });
+      expect(signInRepository.acceptInviteWithAccount.mock.calls[0][0].invitedTo).toBeNull();
+    });
+
+    it("rejects when the row changed or the sub was taken since the lookup", async () => {
+      givenInvitedUser();
+      signInRepository.acceptInviteWithAccount.mockResolvedValue(false);
+      signInRepository.findUserByAccount
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...linkedUser, id: 9 });
+
+      await expect(signIn()).resolves.toEqual({ allowed: false, error: "oidc-account-exists" });
+    });
+
+    it("allows the login when the same login accepted the invite first", async () => {
+      givenInvitedUser();
+      signInRepository.acceptInviteWithAccount.mockResolvedValue(false);
+      signInRepository.findUserByAccount
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...linkedUser, id: 51 });
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 51 } });
+    });
+
+    it("passes a database error from the write on, and does not allow the login", async () => {
+      givenInvitedUser();
+      signInRepository.acceptInviteWithAccount.mockRejectedValue(new Error("database is down"));
+
+      await expect(signIn()).rejects.toThrow("database is down");
+    });
+
+    it("does not use the invite path for a user that the auto-link rule links", async () => {
+      givenLinkableUser();
+
+      await expect(signIn()).resolves.toMatchObject({ allowed: true, user: { id: 42 } });
+      expect(signInRepository.acceptInviteWithAccount).not.toHaveBeenCalled();
+      expect(signInRepository.createAccount).toHaveBeenCalledTimes(1);
     });
   });
 

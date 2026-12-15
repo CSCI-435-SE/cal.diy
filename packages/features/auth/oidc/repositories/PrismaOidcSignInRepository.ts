@@ -1,6 +1,7 @@
 import type {
   OidcAccountKeyDto,
   OidcAccountLinkDto,
+  OidcInviteAcceptDto,
   OidcLinkCandidateDto,
   OidcLinkedUserDto,
   OidcNewUserDto,
@@ -8,7 +9,7 @@ import type {
 } from "@calcom/lib/dto/OidcSignInDto";
 import type { PrismaClient } from "@calcom/prisma";
 import { Prisma } from "@calcom/prisma/client";
-import { CreationSource, IdentityProvider } from "@calcom/prisma/enums";
+import { CreationSource, IdentityProvider, UserPermissionRole } from "@calcom/prisma/enums";
 
 const linkedUserSelect = {
   id: true,
@@ -50,6 +51,12 @@ export class PrismaOidcSignInRepository {
         ...linkedUserSelect,
         role: true,
         emailVerified: true,
+        username: true,
+        invitedTo: true,
+        identityProvider: true,
+        _count: { select: { accounts: true } },
+        // Only whether a password row exists. The hash is never read.
+        password: { select: { userId: true } },
         accounts: {
           where: { provider: { startsWith: OIDC_ACCOUNT_PROVIDER_PREFIX } },
           select: { id: true },
@@ -66,7 +73,77 @@ export class PrismaOidcSignInRepository {
       role: user.role,
       emailVerified: user.emailVerified !== null,
       hasOidcAccount: user.accounts.length > 0,
+      hasAccount: user._count.accounts > 0,
+      identityProvider: user.identityProvider,
+      hasPassword: user.password !== null,
+      hasUsername: user.username !== null,
+      invitedTo: user.invitedTo,
     };
+  }
+
+  /**
+   * Returns false when the user is no longer an invited row, or when the username or the
+   * (provider, sub) pair is already taken.
+   */
+  async acceptInviteWithAccount(data: OidcInviteAcceptDto): Promise<boolean> {
+    // The filter repeats the invited state, because the lookup and this write are two statements.
+    // A row that was completed or changed since the lookup is not written.
+    const acceptUser = this.prismaClient.user.update({
+      where: {
+        id: data.userId,
+        email: data.email,
+        emailVerified: null,
+        username: null,
+        invitedTo: data.invitedTo,
+        identityProvider: IdentityProvider.CAL,
+        role: UserPermissionRole.USER,
+        twoFactorEnabled: false,
+        locked: false,
+        password: { is: null },
+        accounts: { none: {} },
+      },
+      data: {
+        emailVerified: new Date(),
+        name: data.name,
+        username: data.username,
+        accounts: {
+          create: {
+            type: "oauth",
+            provider: data.provider,
+            providerAccountId: data.providerAccountId,
+            providerEmail: data.email,
+          },
+        },
+      },
+      select: { id: true },
+    });
+    // invitedTo stays on the user after an invite is withdrawn. Only a membership row that is still
+    // pending is accepted, so the login never creates a membership or a profile.
+    const acceptMembership =
+      data.invitedTo === null
+        ? []
+        : [
+            this.prismaClient.membership.updateMany({
+              where: { userId: data.userId, teamId: data.invitedTo, accepted: false },
+              data: { accepted: true },
+            }),
+          ];
+    // The sign-up handler would set a password on this user for a holder of the old invite link.
+    const deleteInviteTokens = this.prismaClient.verificationToken.deleteMany({
+      where: { identifier: data.email, teamId: { not: null } },
+    });
+    try {
+      await this.prismaClient.$transaction([acceptUser, ...acceptMembership, deleteInviteTokens]);
+      return true;
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === "P2002" || error.code === "P2025")
+      ) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async findUserIdBySecondaryEmail(email: string): Promise<number | null> {
