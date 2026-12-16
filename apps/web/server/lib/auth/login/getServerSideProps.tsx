@@ -1,11 +1,11 @@
 import { getServerSession } from "@calcom/features/auth/lib/getServerSession";
 import verifyJwt from "@calcom/features/auth/lib/verifyJwt";
+import { getOidcProviderRepository } from "@calcom/features/auth/oidc/di/OidcProviderRepository.container";
 import { getSafeRedirectUrl } from "@calcom/lib/getSafeRedirectUrl";
 import prisma from "@calcom/prisma";
 import { IS_GOOGLE_LOGIN_ENABLED } from "@server/lib/constants";
 import type { GetServerSidePropsContext } from "next";
 import { getCsrfToken } from "next-auth/react";
-import type { OidcProviderForLogin } from "~/auth/lib/oidcLoginButtons";
 import { toOidcLoginButtons } from "~/auth/lib/oidcLoginButtons";
 
 export async function getServerSideProps(context: GetServerSidePropsContext) {
@@ -74,8 +74,7 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
       },
     };
   }
-  // Empty until #136 merges; then this becomes getOidcProviderRepository().findEnabled().
-  const enabledOidcProviders: OidcProviderForLogin[] = [];
+  const enabledOidcProviders = await getOidcProviderRepository().findEnabled();
 
   return {
     props: {

@@ -1,10 +1,7 @@
-// Mirrors the fields this file needs from #136's OidcProviderPublicDto (packages/lib/dto/OidcProviderDto.ts).
-// Replace with that type once #136 merges.
-export type OidcProviderForLogin = {
-  id: string;
-  displayName: string;
-  allowSignup: boolean;
-};
+import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
+
+// Only the fields the buttons are built from, so tests and callers need not build a whole provider.
+export type OidcProviderForLogin = Pick<OidcProviderPublicDto, "id" | "displayName" | "allowSignup">;
 
 export type OidcLoginButton = {
   id: string;

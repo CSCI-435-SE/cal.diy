@@ -228,6 +228,11 @@ const getTabs = (
           trackingMetadata: { section: "admin", page: "oauth" },
         },
         {
+          name: "identity_providers",
+          href: "/settings/admin/identity-providers",
+          trackingMetadata: { section: "admin", page: "identity_providers" },
+        },
+        {
           name: "Playground",
           href: "/settings/admin/playground",
           trackingMetadata: { section: "admin", page: "playground" },

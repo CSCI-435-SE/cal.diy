@@ -17,7 +17,8 @@ vi.mock("@calcom/lib/logger", () => ({
 }));
 
 import { OIDC_PROVIDER_ERROR_KEYS as KEYS } from "../lib/oidcProviderErrorKeys";
-import { MAX_OIDC_PROVIDERS, OidcProviderService } from "./OidcProviderService";
+import { MAX_OIDC_PROVIDERS } from "../lib/oidcProviderSchemas";
+import { OidcProviderService } from "./OidcProviderService";
 
 const KEY = "0123456789abcdef0123456789abcdef";
 const SECRET = "plaintext-client-secret-value";

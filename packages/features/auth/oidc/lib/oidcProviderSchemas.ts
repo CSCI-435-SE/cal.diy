@@ -78,6 +78,10 @@ const positionSchema = z.number().int(KEYS.positionNotInteger).min(0, KEYS.posit
 
 export const OIDC_DEFAULT_SCOPES = "openid email profile";
 
+// Shared with the admin page (#174), which hides Add at the limit, so it lives here rather than in the
+// service: importing the service would bundle its server-only imports into the page.
+export const MAX_OIDC_PROVIDERS = 10;
+
 export const oidcIssuerSchema = z
   .string({ required_error: KEYS.issuerRequired })
   .trim()
