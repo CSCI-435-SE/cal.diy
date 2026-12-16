@@ -4,6 +4,7 @@ import type {
   OidcProviderDto,
   OidcProviderGuardedDeleteResultDto,
   OidcProviderPublicDto,
+  OidcProviderSummaryDto,
   OidcProviderUpdateDto,
   OidcProviderWithEncryptedSecretDto,
 } from "@calcom/lib/dto/OidcProviderDto";
@@ -27,6 +28,14 @@ const adminSelect = {
   position: true,
   createdAt: true,
   updatedAt: true,
+} satisfies Prisma.OidcProviderSelect;
+
+// For user-facing pages: no issuer, client ID, scopes or domain lists (#177 criterion 2).
+const summarySelect = {
+  id: true,
+  displayName: true,
+  enabled: true,
+  position: true,
 } satisfies Prisma.OidcProviderSelect;
 
 const displayOrder: Prisma.OidcProviderOrderByWithRelationInput[] = [
@@ -69,6 +78,10 @@ export class PrismaOidcProviderRepository {
       orderBy: displayOrder,
       select: adminSelect,
     });
+  }
+
+  async listSummaries(): Promise<OidcProviderSummaryDto[]> {
+    return this.prismaClient.oidcProvider.findMany({ orderBy: displayOrder, select: summarySelect });
   }
 
   async findById(id: string): Promise<OidcProviderDto | null> {
@@ -169,8 +182,12 @@ export class PrismaOidcProviderRepository {
 
   async deleteWithAccounts(id: string): Promise<void> {
     await this.prismaClient.$transaction(async (tx) => {
-      const provider = await tx.oidcProvider.findUnique({ where: { id }, select: { id: true } });
-      if (!provider) {
+      // FOR UPDATE waits for a link confirm that holds FOR SHARE on this provider (#177). Without it,
+      // the deleteMany below could miss the row that the confirm is inserting, and the provider delete
+      // would then wait for that confirm and leave its row behind.
+      const provider = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM "OidcProvider" WHERE id = ${id} FOR UPDATE`;
+      if (provider.length === 0) {
         throw ErrorWithCode.Factory.NotFound(`OIDC provider ${id} not found`);
       }
       await tx.account.deleteMany({ where: { provider: getOidcAccountProviderId(id) } });

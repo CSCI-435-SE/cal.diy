@@ -43,3 +43,14 @@ export type OidcProviderGuardedDeleteResultDto =
   | { deleted: true }
   | { deleted: false; reason: "enabled" }
   | { deleted: false; reason: "linked_users"; linkedUserCount: number };
+
+/**
+ * What a user-facing page may read about a provider: no issuer, client ID, scopes or domain lists
+ * (#177 criterion 2).
+ */
+export interface OidcProviderSummaryDto {
+  id: string;
+  displayName: string;
+  enabled: boolean;
+  position: number;
+}
