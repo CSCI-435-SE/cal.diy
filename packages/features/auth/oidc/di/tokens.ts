@@ -9,4 +9,8 @@ export const OIDC_DI_TOKENS = {
   OIDC_DISCOVERY_SERVICE_MODULE: Symbol("OidcDiscoveryServiceModule"),
   OIDC_PROVIDER_SERVICE: Symbol("OidcProviderService"),
   OIDC_PROVIDER_SERVICE_MODULE: Symbol("OidcProviderServiceModule"),
+  OIDC_CONNECTED_LOGIN_REPOSITORY: Symbol("OidcConnectedLoginRepository"),
+  OIDC_CONNECTED_LOGIN_REPOSITORY_MODULE: Symbol("OidcConnectedLoginRepositoryModule"),
+  OIDC_CONNECTED_LOGIN_SERVICE: Symbol("OidcConnectedLoginService"),
+  OIDC_CONNECTED_LOGIN_SERVICE_MODULE: Symbol("OidcConnectedLoginServiceModule"),
 };
