@@ -2,7 +2,6 @@ import dayjs from "@calcom/dayjs";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildDateRanges,
-  getPartialDayOutOfOfficeRanges,
   getPartialDayOutOfOfficeWindows,
   intersect,
   isWholeDayOutOfOffice,
@@ -1294,11 +1293,11 @@ describe("isWholeDayOutOfOffice", () => {
   });
 });
 
-describe("getPartialDayOutOfOfficeRanges", () => {
+describe("getPartialDayOutOfOfficeWindows", () => {
   const timeZone = "America/New_York";
 
   it("drops whole-day entries and keeps partial-day entries", () => {
-    const ranges = getPartialDayOutOfOfficeRanges(
+    const ranges = getPartialDayOutOfOfficeWindows(
       [
         { start: new Date("2026-10-07T00:00:00.000Z"), end: new Date("2026-10-07T23:59:59.999Z") },
         { start: new Date("2026-10-08T14:00:00.000Z"), end: new Date("2026-10-08T16:00:00.000Z") },
@@ -1311,7 +1310,7 @@ describe("getPartialDayOutOfOfficeRanges", () => {
   });
 
   it("reads the stored wall-clock time in the host's timezone", () => {
-    const [range] = getPartialDayOutOfOfficeRanges(
+    const [range] = getPartialDayOutOfOfficeWindows(
       [{ start: new Date("2026-10-08T14:00:00.000Z"), end: new Date("2026-10-08T16:00:00.000Z") }],
       timeZone
     );
@@ -1324,7 +1323,7 @@ describe("getPartialDayOutOfOfficeRanges", () => {
   });
 
   it("uses the offset in force on each side of the spring DST change (2026-03-08)", () => {
-    const [before, after] = getPartialDayOutOfOfficeRanges(
+    const [before, after] = getPartialDayOutOfOfficeWindows(
       [
         { start: new Date("2026-03-07T14:00:00.000Z"), end: new Date("2026-03-07T16:00:00.000Z") },
         { start: new Date("2026-03-08T14:00:00.000Z"), end: new Date("2026-03-08T16:00:00.000Z") },
@@ -1338,7 +1337,7 @@ describe("getPartialDayOutOfOfficeRanges", () => {
 
   it("keeps a window that spans the spring DST change at its wall-clock edges", () => {
     // The clocks jump from 02:00 to 03:00, so 01:30 EST to 03:30 EDT is one real hour.
-    const [range] = getPartialDayOutOfOfficeRanges(
+    const [range] = getPartialDayOutOfOfficeWindows(
       [{ start: new Date("2026-03-08T01:30:00.000Z"), end: new Date("2026-03-08T03:30:00.000Z") }],
       timeZone
     );
@@ -1349,7 +1348,7 @@ describe("getPartialDayOutOfOfficeRanges", () => {
 
   it("keeps a window that spans the autumn DST change at its wall-clock edges", () => {
     // 01:00-02:00 happens twice, so 00:30 EDT to 03:30 EST is four real hours.
-    const [range] = getPartialDayOutOfOfficeRanges(
+    const [range] = getPartialDayOutOfOfficeWindows(
       [{ start: new Date("2026-11-01T00:30:00.000Z"), end: new Date("2026-11-01T03:30:00.000Z") }],
       timeZone
     );
@@ -1361,7 +1360,7 @@ describe("getPartialDayOutOfOfficeRanges", () => {
   it("removes exactly the window when subtracted from a working day", () => {
     // Working hours 09:00-17:00 EDT on 2026-10-08, away 14:00-16:00.
     const workingDay = [{ start: dayjs("2026-10-08T13:00:00.000Z"), end: dayjs("2026-10-08T21:00:00.000Z") }];
-    const away = getPartialDayOutOfOfficeRanges(
+    const away = getPartialDayOutOfOfficeWindows(
       [{ start: new Date("2026-10-08T14:00:00.000Z"), end: new Date("2026-10-08T16:00:00.000Z") }],
       timeZone
     );
@@ -1373,10 +1372,6 @@ describe("getPartialDayOutOfOfficeRanges", () => {
       ["2026-10-08T20:00:00.000Z", "2026-10-08T21:00:00.000Z"],
     ]);
   });
-});
-
-describe("getPartialDayOutOfOfficeWindows", () => {
-  const timeZone = "America/New_York";
 
   it("lists the one date a window inside a day touches, with its instants", () => {
     const entry = { start: new Date("2026-10-08T14:00:00.000Z"), end: new Date("2026-10-08T16:00:00.000Z") };

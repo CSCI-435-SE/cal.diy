@@ -276,13 +276,6 @@ export function getPartialDayOutOfOfficeWindows<T extends { start: Date; end: Da
     });
 }
 
-export function getPartialDayOutOfOfficeRanges(
-  entries: { start: Date; end: Date }[],
-  timeZone: string
-): DateRange[] {
-  return getPartialDayOutOfOfficeWindows(entries, timeZone).map(({ start, end }) => ({ start, end }));
-}
-
 export function buildDateRanges({
   availability,
   timeZone /* Organizer timeZone */,
