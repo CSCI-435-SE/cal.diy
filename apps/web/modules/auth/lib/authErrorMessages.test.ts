@@ -39,6 +39,9 @@ describe("getAuthErrorPageMessage", () => {
     ["oidc-signup-not-allowed", "auth_error_oidc_signup_not_allowed"],
     ["oidc-account-exists", "auth_error_oidc_account_exists"],
     ["unknown-provider", "auth_error_unknown_provider"],
+    ["oidc-link-not-allowed", "oidc_link_not_allowed"],
+    ["oidc-link-already-linked", "oidc_link_already_linked"],
+    ["oidc-link-provider-already-linked", "oidc_link_provider_already_linked"],
   ])("maps the new code %s to %s", (code, key) => {
     expect(getAuthErrorPageMessage(t, code, undefined)).toBe(key);
   });

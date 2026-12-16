@@ -130,6 +130,12 @@ vi.mock("@calcom/features/auth/oidc/di/OidcSignInService.container", () => ({
   getOidcSignInService: () => ({ signIn: (...args: unknown[]) => mockOidcSignIn(...args) }),
 }));
 
+const mockGetConnectedLoginService = vi.fn();
+
+vi.mock("@calcom/features/auth/oidc/di/OidcConnectedLoginService.container", () => ({
+  getOidcConnectedLoginService: () => mockGetConnectedLoginService(),
+}));
+
 vi.mock("@calcom/features/credentials/repositories/CredentialRepository", () => ({
   CredentialRepository: {
     findFirstByAppIdAndUserId: (...args: unknown[]) => mockCredentialRepoFindFirst(...args),
@@ -158,6 +164,7 @@ vi.mock("@calcom/features/auth/lib/outlook", () => ({
   OUTLOOK_CLIENT_ID: "mock-client-id",
   OUTLOOK_CLIENT_SECRET: "mock-client-secret",
   OUTLOOK_LOGIN_ENABLED: true,
+  IS_OUTLOOK_LOGIN_ENABLED: true,
 }));
 
 vi.mock("@vercel/functions", () => ({
@@ -192,6 +199,7 @@ vi.mock("@googleapis/calendar", () => ({
 
 vi.mock("next-auth/jwt", () => ({
   encode: vi.fn(),
+  decode: vi.fn(),
 }));
 
 vi.mock("./signJwt", () => ({
@@ -462,7 +470,12 @@ describe("CredentialsProvider authorize", () => {
       mockFindByEmailAndIncludeProfilesAndPassword.mockResolvedValue(createTwoFactorUser());
 
       await expect(
-        authorizeCredentials({ email: "test@example.com", password: "wrong", totpCode: "123456", backupCode: "" })
+        authorizeCredentials({
+          email: "test@example.com",
+          password: "wrong",
+          totpCode: "123456",
+          backupCode: "",
+        })
       ).rejects.toThrow(ErrorCode.IncorrectEmailPassword);
       expect(mockVerifyJwt).not.toHaveBeenCalled();
     });
@@ -1915,5 +1928,209 @@ describe("OIDC providers (#164, #175)", () => {
     getOptions({ ...baseArgs, dynamicProviders: [oidcProvider] });
 
     expect(getOptions(baseArgs).providers).not.toContain(oidcProvider);
+  });
+
+  // The real service over in-memory repositories, so these tests cover the link step's own decisions
+  // and not only that signIn calls it.
+  describe("the link step for a signed-in user (#177 criteria 8–12)", () => {
+    const SESSION_USER = { userId: 7, isImpersonated: false };
+    const PROVIDER = "oidc-clx123abc";
+    const links: { provider: string; providerAccountId: string }[] = [];
+    const otherOwners = new Map<string, number>();
+    let providers: { id: string; displayName: string; enabled: boolean; position: number }[];
+    let mockEncode: ReturnType<typeof vi.fn>;
+
+    const claimsWith = (overrides: Record<string, unknown> = {}) => ({
+      sub: "kc-user-1",
+      email: "Alex@Corp.Example",
+      email_verified: true,
+      ...overrides,
+    });
+
+    const runLinkStep = (
+      getSessionUser: (() => Promise<typeof SESSION_USER | null>) | undefined,
+      profile: Record<string, unknown> = claimsWith(),
+      provider = PROVIDER
+    ) =>
+      getOptions({ ...baseArgs, getSessionUser }).callbacks!.signIn!({
+        user: { id: "kc-user-1", name: "Alex Doe", email: "alex@corp.example", emailVerified: new Date() },
+        account: { provider, type: "oauth", providerAccountId: "kc-user-1" },
+        profile,
+      } as SignInParams);
+    const signedIn =
+      (user = SESSION_USER) =>
+      async () =>
+        user;
+
+    beforeEach(async () => {
+      links.length = 0;
+      otherOwners.clear();
+      providers = [{ id: "clx123abc", displayName: "Acme SSO", enabled: true, position: 0 }];
+      const jwt = await import("next-auth/jwt");
+      mockEncode = vi.mocked(jwt.encode);
+      mockEncode.mockResolvedValue("encrypted-link-token");
+
+      const { OidcConnectedLoginService } = await import("../oidc/services/OidcConnectedLoginService");
+      const connectedLoginRepository = {
+        findLinksByUserId: vi.fn(async () =>
+          links.map((row, index) => ({
+            accountId: `acc_${index}`,
+            ...row,
+            providerEmail: "old@corp.example",
+            createdAt: null,
+          }))
+        ),
+        findLoginMethodsByUserId: vi.fn(async () => ({
+          hasPassword: true,
+          identityProvider: "CAL" as const,
+        })),
+        findOwnerUserId: vi.fn(
+          async ({ provider, providerAccountId }: { provider: string; providerAccountId: string }) => {
+            if (links.some((row) => row.provider === provider && row.providerAccountId === providerAccountId))
+              return 7;
+            return otherOwners.get(`${provider}|${providerAccountId}`) ?? null;
+          }
+        ),
+        withUserLock: vi.fn(),
+      };
+      mockGetConnectedLoginService.mockReturnValue(
+        new OidcConnectedLoginService(
+          { connectedLoginRepository, providerRepository: { listSummaries: async () => providers } },
+          { isGoogleLoginEnabled: false, isOutlookLoginEnabled: false, linkTokenSecret: "test-secret" }
+        )
+      );
+    });
+
+    const expectNothingWritten = () => {
+      expect(mockOidcSignIn).not.toHaveBeenCalled();
+      expectNoSharedSignInPath();
+    };
+
+    it("sends a link with a different email to the confirm page, with the email only in the encrypted token", async () => {
+      const target = await runLinkStep(signedIn());
+
+      expect(target).toBe("/settings/security/connected-logins/confirm?token=encrypted-link-token");
+      expect(mockEncode).toHaveBeenCalledWith(
+        expect.objectContaining({
+          token: {
+            linkUserId: 7,
+            linkProvider: PROVIDER,
+            linkProviderAccountId: "kc-user-1",
+            linkProviderEmail: "alex@corp.example",
+          },
+          maxAge: 600,
+        })
+      );
+      expectNothingWritten();
+    });
+
+    type LinkStepCase = {
+      label: string;
+      session?: Partial<typeof SESSION_USER>;
+      claims?: Record<string, unknown>;
+      arrange?: () => void;
+      error: string;
+    };
+    const rejectedCases: LinkStepCase[] = [
+      { label: "an impersonated session", session: { isImpersonated: true }, error: "oidc-link-not-allowed" },
+      {
+        label: "a disabled provider",
+        arrange: () => {
+          providers[0].enabled = false;
+        },
+        error: "unknown-provider",
+      },
+      {
+        label: "a removed provider",
+        arrange: () => {
+          providers.splice(0, 1);
+        },
+        error: "unknown-provider",
+      },
+      { label: "a missing email claim", claims: { email: undefined }, error: "missing-email" },
+      { label: "an unverified email", claims: { email_verified: false }, error: "unverified-email" },
+      {
+        label: 'email_verified "true" as a string',
+        claims: { email_verified: "true" },
+        error: "unverified-email",
+      },
+      { label: "two addresses", claims: { email: "a@b.com,c@d.com" }, error: "missing-email" },
+      { label: "a display name", claims: { email: "Ada <ada@uni.edu>" }, error: "missing-email" },
+      { label: "a domain with no dot", claims: { email: "ada@localhost" }, error: "missing-email" },
+      { label: "a non-ASCII letter", claims: { email: "\u212Aada@uni.edu" }, error: "missing-email" },
+      {
+        label: "more than 254 characters",
+        claims: { email: `${"a".repeat(64)}@${"b".repeat(186)}.com` },
+        error: "missing-email",
+      },
+      {
+        label: "an identity linked to another user",
+        arrange: () => {
+          otherOwners.set(`${PROVIDER}|kc-user-1`, 99);
+        },
+        error: "oidc-link-already-linked",
+      },
+      {
+        label: "a second identity at a provider the user is linked to",
+        arrange: () => {
+          links.push({ provider: PROVIDER, providerAccountId: "kc-user-OLD" });
+        },
+        error: "oidc-link-provider-already-linked",
+      },
+    ];
+
+    it.each(rejectedCases)("rejects $label and writes nothing", async ({
+      session,
+      claims,
+      arrange,
+      error,
+    }) => {
+      arrange?.();
+
+      expect(await runLinkStep(signedIn({ ...SESSION_USER, ...session }), claimsWith(claims))).toBe(
+        `/auth/error?error=${error}`
+      );
+      expect(mockEncode).not.toHaveBeenCalled();
+      expectNothingWritten();
+    });
+
+    it("sends an identity already linked to the user back to the page with a notice", async () => {
+      links.push({ provider: PROVIDER, providerAccountId: "kc-user-1" });
+
+      expect(await runLinkStep(signedIn())).toBe("/settings/security/connected-logins?notice=already-linked");
+      expectNothingWritten();
+    });
+
+    it("keeps a signed-out OIDC login on the login path", async () => {
+      expect(await runLinkStep(async () => null)).toBe(true);
+
+      expect(mockOidcSignIn).toHaveBeenCalledTimes(1);
+      expect(mockGetConnectedLoginService).not.toHaveBeenCalled();
+    });
+
+    it("treats getOptions without the getter as signed out", async () => {
+      expect(await runLinkStep(undefined)).toBe(true);
+
+      expect(mockOidcSignIn).toHaveBeenCalledTimes(1);
+      expect(mockGetConnectedLoginService).not.toHaveBeenCalled();
+    });
+
+    it("does not read the session for a sign-in that is not OIDC", async () => {
+      const getSessionUser = vi.fn(signedIn());
+
+      await runLinkStep(getSessionUser, claimsWith(), "google");
+
+      expect(getSessionUser).not.toHaveBeenCalled();
+      expect(mockGetConnectedLoginService).not.toHaveBeenCalled();
+    });
+
+    it("sends a failed link step to the error page without the error's message", async () => {
+      mockEncode.mockRejectedValue(new Error("secret detail alex@corp.example"));
+
+      const target = await runLinkStep(signedIn());
+
+      expect(target).toBe("/auth/error?error=oidc-sign-in-failed");
+      expectNothingWritten();
+    });
   });
 });

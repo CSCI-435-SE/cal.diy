@@ -57,6 +57,19 @@ beforeEach(() => {
 });
 
 describe("PrismaOidcProviderRepository", () => {
+  describe("listSummaries (#177)", () => {
+    it("selects only the id, display name, enabled state and position, in the admin's order", async () => {
+      const summary = { id: "prov_1", displayName: "Keycloak", enabled: true, position: 0 };
+      prismaMock.oidcProvider.findMany.mockResolvedValue([summary]);
+
+      await expect(repository.listSummaries()).resolves.toEqual([summary]);
+      expect(prismaMock.oidcProvider.findMany).toHaveBeenCalledWith({
+        orderBy: [{ position: "asc" }, { createdAt: "asc" }],
+        select: { id: true, displayName: true, enabled: true, position: true },
+      });
+    });
+  });
+
   describe("findEnabled (criterion 5)", () => {
     it("asks only for enabled providers, by position and then createdAt", async () => {
       prismaMock.oidcProvider.findMany.mockResolvedValue([]);
@@ -509,7 +522,7 @@ describe("PrismaOidcProviderRepository", () => {
 
   describe("deleteWithAccounts (criterion 10)", () => {
     it("deletes the linked accounts and the provider inside one transaction", async () => {
-      tx.oidcProvider.findUnique.mockResolvedValue({ id: "prov_1" });
+      tx.$queryRaw.mockResolvedValue([{ id: "prov_1" }]);
 
       await repository.deleteWithAccounts("prov_1");
 
@@ -518,8 +531,21 @@ describe("PrismaOidcProviderRepository", () => {
       expect(tx.oidcProvider.delete).toHaveBeenCalledWith({ where: { id: "prov_1" } });
     });
 
+    it("locks the provider row FOR UPDATE before it deletes the linked accounts (#177)", async () => {
+      tx.$queryRaw.mockResolvedValue([{ id: "prov_1" }]);
+
+      await repository.deleteWithAccounts("prov_1");
+
+      const [strings, id] = tx.$queryRaw.mock.calls[0] as [TemplateStringsArray, string];
+      expect(strings.join("?")).toMatch(/SELECT id FROM "OidcProvider" WHERE id = \? FOR UPDATE/);
+      expect(id).toBe("prov_1");
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.account.deleteMany.mock.invocationCallOrder[0]
+      );
+    });
+
     it("throws NotFound and deletes nothing for an unknown id", async () => {
-      tx.oidcProvider.findUnique.mockResolvedValue(null);
+      tx.$queryRaw.mockResolvedValue([]);
 
       const error = await repository.deleteWithAccounts("missing").catch((e: unknown) => e);
 
@@ -530,7 +556,7 @@ describe("PrismaOidcProviderRepository", () => {
     });
 
     it("rejects the transaction when the account delete fails, so the provider is kept", async () => {
-      tx.oidcProvider.findUnique.mockResolvedValue({ id: "prov_1" });
+      tx.$queryRaw.mockResolvedValue([{ id: "prov_1" }]);
       const failure = new Error("account delete failed");
       tx.account.deleteMany.mockRejectedValue(failure);
 
@@ -539,7 +565,7 @@ describe("PrismaOidcProviderRepository", () => {
     });
 
     it("rejects the transaction when the provider delete fails", async () => {
-      tx.oidcProvider.findUnique.mockResolvedValue({ id: "prov_1" });
+      tx.$queryRaw.mockResolvedValue([{ id: "prov_1" }]);
       const failure = new Error("provider delete failed");
       tx.oidcProvider.delete.mockRejectedValue(failure);
 

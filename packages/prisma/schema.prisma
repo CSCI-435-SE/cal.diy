@@ -1255,6 +1255,9 @@ model Account {
   scope             String?
   id_token          String? @db.Text
   session_state     String?
+  // When the link was made (#177). Rows from before the column existed stay NULL, so no link shows
+  // the migration date as the day it was made.
+  createdAt         DateTime? @default(now())
 
   user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
 

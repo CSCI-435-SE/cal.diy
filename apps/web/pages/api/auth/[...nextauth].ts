@@ -1,4 +1,5 @@
 import process from "node:process";
+import { getServerSession } from "@calcom/features/auth/lib/getServerSession";
 import { getOptions } from "@calcom/features/auth/lib/next-auth-options";
 import { getOidcProviderRepository } from "@calcom/features/auth/oidc/di/OidcProviderRepository.container";
 import { loadOidcNextAuthProviders } from "@calcom/features/auth/oidc/lib/loadOidcNextAuthProviders";
@@ -26,6 +27,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       getDubId: () => req.cookies.dub_id || req.cookies.dclid,
       getTrackingData: () => getTrackingFromCookies(req.cookies, req.query),
       dynamicProviders,
+      // Read only for an OIDC callback, so other sign-ins do not pay for the session lookup.
+      getSessionUser: async () => {
+        const session = await getServerSession({ req });
+        if (!session?.user?.id) return null;
+        return { userId: session.user.id, isImpersonated: Boolean(session.user.impersonatedBy) };
+      },
     })
   );
 };

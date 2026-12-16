@@ -2,12 +2,18 @@ import process from "node:process";
 import { updateProfilePhotoGoogle } from "@calcom/app-store/_utils/oauth/updateProfilePhotoGoogle";
 import { updateProfilePhotoMicrosoft } from "@calcom/app-store/_utils/oauth/updateProfilePhotoMicrosoft";
 import { createGoogleCalendarServiceWithGoogleType } from "@calcom/app-store/googlecalendar/lib/CalendarService";
+import {
+  GOOGLE_CLIENT_ID,
+  GOOGLE_CLIENT_SECRET,
+  IS_GOOGLE_LOGIN_ENABLED,
+} from "@calcom/features/auth/lib/googleLogin";
 import { getIdentityProvider } from "@calcom/features/auth/lib/identityProviders";
 import {
   OUTLOOK_CLIENT_ID,
   OUTLOOK_CLIENT_SECRET,
   OUTLOOK_LOGIN_ENABLED,
 } from "@calcom/features/auth/lib/outlook";
+import { getOidcConnectedLoginService } from "@calcom/features/auth/oidc/di/OidcConnectedLoginService.container";
 import { getOidcSignInService } from "@calcom/features/auth/oidc/di/OidcSignInService.container";
 import { isOidcProviderId } from "@calcom/features/auth/oidc/lib/oidcProviderId";
 import { CredentialRepository } from "@calcom/features/credentials/repositories/CredentialRepository";
@@ -28,6 +34,7 @@ import {
 } from "@calcom/lib/constants";
 import { symmetricDecrypt, symmetricEncrypt } from "@calcom/lib/crypto";
 import { defaultCookies } from "@calcom/lib/default-cookies";
+import type { OidcSessionUserDto } from "@calcom/lib/dto/OidcConnectedLoginDto";
 import { isENVDev } from "@calcom/lib/env";
 import logger from "@calcom/lib/logger";
 import { randomString } from "@calcom/lib/random";
@@ -98,11 +105,6 @@ const AdapterAccountPresenter = {
 };
 
 const log = logger.getSubLogger({ prefix: ["next-auth-options"] });
-const GOOGLE_API_CREDENTIALS = process.env.GOOGLE_API_CREDENTIALS || "{}";
-const { client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET } =
-  JSON.parse(GOOGLE_API_CREDENTIALS)?.web || {};
-const GOOGLE_LOGIN_ENABLED = process.env.GOOGLE_LOGIN_ENABLED === "true";
-const IS_GOOGLE_LOGIN_ENABLED = !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET && GOOGLE_LOGIN_ENABLED);
 const ORGANIZATIONS_AUTOLINK =
   process.env.ORGANIZATIONS_AUTOLINK === "1" || process.env.ORGANIZATIONS_AUTOLINK === "true";
 
@@ -394,6 +396,7 @@ export const getOptions = ({
   getDubId,
   getTrackingData,
   dynamicProviders = [],
+  getSessionUser = async () => null,
 }: {
   /** so we can extract the Dub cookie in both pages and app routers */
   getDubId: () => string | undefined;
@@ -401,6 +404,8 @@ export const getOptions = ({
   getTrackingData: () => TrackingData;
   /** Providers loaded per request (admin-configured OIDC providers), added after the built-in ones */
   dynamicProviders?: Provider[];
+  /** The signed-in user of this request, or null. An OIDC callback with one is a link, not a login (#177). */
+  getSessionUser?: () => Promise<OidcSessionUserDto | null>;
 }): AuthOptions => ({
   adapter: calcomAdapter,
   session: {
@@ -892,6 +897,17 @@ export const getOptions = ({
       if (account?.provider && isOidcProviderId(account.provider)) {
         if (account.type !== "oauth") return "/auth/error?error=unknown-provider";
         try {
+          // Before the login path: with a session, NextAuth would link a new Account row to the session
+          // user itself, and the login path could create a second user first (#177 criterion 9).
+          const sessionUser = await getSessionUser();
+          if (sessionUser) {
+            return await getOidcConnectedLoginService().startLink({
+              session: sessionUser,
+              provider: account.provider,
+              providerAccountId: account.providerAccountId,
+              claims: { ...profile },
+            });
+          }
           const result = await getOidcSignInService().signIn({
             provider: account.provider,
             providerAccountId: account.providerAccountId,
