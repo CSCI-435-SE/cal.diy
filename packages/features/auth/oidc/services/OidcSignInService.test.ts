@@ -244,6 +244,63 @@ describe("OidcSignInService", () => {
     });
   });
 
+  describe("email format of a new user", () => {
+    it.each([
+      ["two addresses in one claim", "victim@corp.com,ada@uni.edu"],
+      ["a space inside the address", "ada king@uni.edu"],
+      ["a line break inside the address", "ada\nbcc:x@uni.edu"],
+      ["a domain with no dot", "ada@localhost"],
+      ["a display name around the address", "Ada <ada@uni.edu>"],
+      // U+212A, the Kelvin sign, becomes "k" in lower case.
+      ["a letter that lower-cases to an ASCII letter", "\u212aim@uni.edu"],
+      ["more than 254 characters", `${"a".repeat(250)}@uni.edu`],
+    ])("creates no user for an email that is not one plain address: %s", async (_case, email) => {
+      await expect(signIn({ ...verifiedClaims, email })).resolves.toEqual({
+        allowed: false,
+        error: "missing-email",
+      });
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+    });
+
+    it("does not let a second address pass the allowed-domains list", async () => {
+      providerRepository.findEnabled.mockResolvedValue([{ ...uniProvider, allowedDomains: ["uni.edu"] }]);
+
+      await expect(signIn({ ...verifiedClaims, email: "victim@corp.com,ada@uni.edu" })).resolves.toEqual({
+        allowed: false,
+        error: "missing-email",
+      });
+      expect(signInRepository.createUserWithAccount).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["ada+calendar@uni.edu"],
+      ["o'brien@uni.edu"],
+      ["Ada.Lovelace@Mail.Uni.EDU"],
+    ])("creates the user for the plain address %s", async (email) => {
+      await expect(signIn({ ...verifiedClaims, email })).resolves.toMatchObject({ allowed: true });
+      expect(signInRepository.createUserWithAccount.mock.calls[0][0].email).toBe(email.toLowerCase());
+    });
+
+    it("still signs in a returning linked user whose provider sends such an email", async () => {
+      signInRepository.findUserByAccount.mockResolvedValue(linkedUser);
+
+      await expect(signIn({ ...verifiedClaims, email: "ada@localhost" })).resolves.toEqual({
+        allowed: true,
+        user: linkedUser,
+        isNewUser: false,
+      });
+    });
+
+    it("reports an existing account before the format", async () => {
+      signInRepository.findUserIdByEmailIncludeSecondaryEmails.mockResolvedValue(42);
+
+      await expect(signIn({ ...verifiedClaims, email: "ada@localhost" })).resolves.toEqual({
+        allowed: false,
+        error: "oidc-account-exists",
+      });
+    });
+  });
+
   describe("new user (#175 criteria 7, 12 and 13)", () => {
     it("creates the user with the lower-cased email and the Account key, and allows the login", async () => {
       await expect(signIn({ ...verifiedClaims, email: "Ada@Uni.edu" })).resolves.toEqual({

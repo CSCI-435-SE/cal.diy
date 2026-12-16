@@ -5,6 +5,7 @@ import type { PrismaOidcSignInRepository } from "@calcom/features/auth/oidc/repo
 import type { IFeatureRepository } from "@calcom/features/flags/repositories/PrismaFeatureRepository";
 import type { OidcProviderPublicDto } from "@calcom/lib/dto/OidcProviderDto";
 import type { OidcLinkedUserDto } from "@calcom/lib/dto/OidcSignInDto";
+import { emailSchema } from "@calcom/lib/emailSchema";
 import logger from "@calcom/lib/logger";
 import { randomString } from "@calcom/lib/random";
 import slugify from "@calcom/lib/slugify";
@@ -96,6 +97,14 @@ export class OidcSignInService {
     if (await this.isSignupDisabledSiteWide()) return this.reject("oidc-signup-not-allowed", provider);
     if (!oidcProvider.allowSignup || !isDomainAllowed(oidcProvider, address.domain)) {
       return this.reject("oidc-signup-not-allowed", provider);
+    }
+
+    // The email of a new user becomes a mail recipient. readEmail accepts any text around one last
+    // "@", so "a@b.com,c@d.com" would pass the domain check as d.com. The claim is checked before it
+    // is lower-cased, because a non-ASCII letter can lower-case to an ASCII one, which gives an
+    // address that the provider never sent.
+    if (!emailSchema.safeParse(readText(claims.email)).success) {
+      return this.reject("missing-email", provider);
     }
 
     const name = readText(claims.name) ?? readText(claims.preferred_username) ?? address.localPart;
