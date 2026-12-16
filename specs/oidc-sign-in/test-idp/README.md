@@ -66,7 +66,7 @@ Keycloak sends `email_verified: false` for a user with no email, so the `noemail
 
 > **The test deletes local data.** Before and after each test, it removes any Cal.diy provider that has this issuer and client ID, and the Cal.diy users of this realm. This includes a provider you added for the [demo](#demo).
 
-1. Start Keycloak and [check that it is up](#check-that-it-is-up).
+1. Start Keycloak and [check that it is up](#check-that-it-is-up). If you changed the test users in Keycloak's admin console, [reset Keycloak](#stop-and-reset) first. The test expects the original names and emails.
 2. Start the database and Cal.diy on `http://localhost:3000`. The database must be seeded, and `CALENDSO_ENCRYPTION_KEY` must be set in `.env`.
 3. From the repo root, run the test. On Windows, use Git Bash.
 
