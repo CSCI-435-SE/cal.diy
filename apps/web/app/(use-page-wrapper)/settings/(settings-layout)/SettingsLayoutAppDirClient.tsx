@@ -95,6 +95,11 @@ const getTabs = (
           href: "/settings/security/two-factor-auth",
           trackingMetadata: { section: "security", page: "2fa_auth" },
         },
+        {
+          name: "connected_logins",
+          href: "/settings/security/connected-logins",
+          trackingMetadata: { section: "security", page: "connected_logins" },
+        },
       ],
     },
     {
