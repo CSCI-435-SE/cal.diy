@@ -18,6 +18,10 @@ const ERROR_PAGE_KEYS = new Map<string, string>([
   ["oidc-signup-not-allowed", "auth_error_oidc_signup_not_allowed"],
   ["oidc-account-exists", "auth_error_oidc_account_exists"],
   ["unknown-provider", "auth_error_unknown_provider"],
+  // The link step for a signed-in user (#177). The keys are the ones the Connected logins page uses.
+  ["oidc-link-not-allowed", "oidc_link_not_allowed"],
+  ["oidc-link-already-linked", "oidc_link_already_linked"],
+  ["oidc-link-provider-already-linked", "oidc_link_provider_already_linked"],
 ]);
 
 // #136 adds OIDC to IdentityProvider; compared as a string so this works before that lands.
